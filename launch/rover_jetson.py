@@ -110,23 +110,35 @@ def generate_launch_description():
 	    arguments=['0.0', '0.0', '-0.39', '0.0', '0.0', '0.0', 'base_link', 'base_footprint']
 	),
 
-	Node(
-            package='pointcloud_to_laserscan', executable='pointcloud_to_laserscan_node',
-            remappings=[('cloud_in', '/zed/zed_node/point_cloud/cloud_registered'), ('scan', '/scan')],
-            parameters=[{
-                'target_frame': 'base_link',
-                'transform_tolerance': 0.01,
-                'min_height': 0.1,  # Ignore the ground (crucial!)
-                'max_height': 1.0,  # Ignore the ceiling/sky
-                'angle_min': -1.0472, # ~ -60 degrees (ZED FOV)
-                'angle_max': 1.0472,  # ~ +60 degrees
-                'angle_increment': 0.0087, # ~ 0.5 degree resolution
-                'scan_time': 0.033,
-                'range_min': 0.3,   # ZED blind spot
-                'range_max': 10.0,
-                'use_inf': True,
-            }]
-        ),
+	# Node(
+    #         package='pointcloud_to_laserscan', executable='pointcloud_to_laserscan_node',
+    #         remappings=[('cloud_in', '/zed/zed_node/point_cloud/cloud_registered'), ('scan', '/scan')],
+    #         parameters=[{
+    #             'target_frame': 'base_link',
+    #             'transform_tolerance': 0.01,
+    #             'min_height': 0.1,  # Ignore the ground (crucial!)
+    #             'max_height': 1.0,  # Ignore the ceiling/sky
+    #             'angle_min': -1.0472, # ~ -60 degrees (ZED FOV)
+    #             'angle_max': 1.0472,  # ~ +60 degrees
+    #             'angle_increment': 0.0087, # ~ 0.5 degree resolution
+    #             'scan_time': 0.033,
+    #             'range_min': 0.3,   # ZED blind spot
+    #             'range_max': 10.0,
+    #             'use_inf': True,
+    #         }]
+    #     ),
+    # Above removed 20261128 by Jiaxu
+
+    Node(
+        package='rslidar_sdk', 
+        executable='humble_start.py',
+        name='rslidar_sdk_node',
+        output='screen',
+        parameters=[{
+            'config_path': os.path.join(pkg_share, 'config', 'rslidar.yaml')}]
+    ),
+
+    
 
         # Webcam nodes (for the arm)
         # Node(
