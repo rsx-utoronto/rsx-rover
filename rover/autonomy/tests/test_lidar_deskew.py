@@ -150,3 +150,162 @@ def test_imu_buffer_drops_duplicates_and_old_samples():
     assert t.min() >= 2.5 and t.max() <= 2.6 and len(w) == len(t)
     t, w = buf.window(10.0, 10.1)                         # nothing inside: keep the nearest sample
     assert len(t) == 1
+
+
+def test_solve_rotation_and_observability():
+    rng = np.random.default_rng(1)
+    R_true = Rotation.from_euler("xyz", [10, -35, 120], degrees=True)
+    b = rng.normal(size=(50, 3))
+    R, obs = dc.solve_rotation(R_true.apply(b) + rng.normal(0, 0.01, b.shape), b)
+    assert np.degrees((R.inv() * R_true).magnitude()) < 1.0 and obs > 0.5
+    b1 = np.outer(rng.normal(size=50), [0.0, 0.0, 1.0])          # every pair along one axis: unobservable
+    _, obs1 = dc.solve_rotation(R_true.apply(b1), b1)
+    assert obs1 < 0.01
+
+
+def test_nearest_axis_rotation():
+    exact = sim.R_LIDAR_FROM_IMU
+    snapped, deg = dc.nearest_axis_rotation(Rotation.from_euler("z", 2, degrees=True) * exact)
+    assert deg == pytest.approx(2.0, abs=1e-6)
+    assert np.allclose(snapped.as_matrix(), exact.as_matrix())
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# lidar_deskew_node with rclpy stubbed out (runs anywhere; on the rover the real node is the same code)
+# ---------------------------------------------------------------------------------------------------------------
+import importlib  # noqa: E402
+import types  # noqa: E402
+from types import SimpleNamespace as NS  # noqa: E402
+
+
+def load_node(monkeypatch, **params):
+    published, logs = [], []
+
+    class Logger:
+        def info(self, m, **k): logs.append(("INFO", m))
+        def warn(self, m, **k): logs.append(("WARN", m))
+        def error(self, m, **k): logs.append(("ERROR", m))
+
+    class Node:
+        def __init__(self, name): self._l = Logger()
+        def declare_parameter(self, name, default): return NS(value=params.get(name, default))
+        def create_publisher(self, *a, **k): return NS(publish=published.append)
+        def create_subscription(self, *a, **k): return None
+        def create_timer(self, *a, **k): return None
+        def get_logger(self): return self._l
+
+    class Time:
+        def __init__(self, seconds=0, nanoseconds=0): self.ns = int(seconds) * 10**9 + int(nanoseconds)
+        def to_msg(self): return NS(sec=self.ns // 10**9, nanosec=self.ns % 10**9)
+
+    class PointCloud2:
+        def __init__(self): self.header = NS(stamp=None, frame_id="")
+
+    def mod(name, **attrs):
+        m = types.ModuleType(name)
+        m.__dict__.update(attrs)
+        monkeypatch.setitem(sys.modules, name, m)
+
+    enum = NS(BEST_EFFORT=0, RELIABLE=1, KEEP_LAST=0)
+    mod("rclpy", init=lambda: None, ok=lambda: True, shutdown=lambda: None, spin=lambda n: None)
+    mod("rclpy.node", Node=Node)
+    mod("rclpy.qos", QoSProfile=lambda **k: None, ReliabilityPolicy=enum, HistoryPolicy=enum)
+    mod("rclpy.duration", Duration=lambda **k: None)
+    mod("rclpy.time", Time=Time)
+    mod("sensor_msgs")
+    mod("sensor_msgs.msg", Imu=object, PointCloud2=PointCloud2)
+    mod("nav_msgs")
+    mod("nav_msgs.msg", Odometry=object)
+    monkeypatch.setitem(sys.modules, "tf2_ros", None)
+    monkeypatch.delitem(sys.modules, "lidar_deskew_node", raising=False)
+    ldn = importlib.import_module("lidar_deskew_node")
+    node = ldn.LidarDeskewNode()
+    node.imu_wait = -1.0  # process as soon as a scan arrives (no wall-clock waiting in tests)
+    return node, published, logs
+
+
+def stamp(t):
+    return NS(sec=int(np.floor(t)), nanosec=int(round((t - np.floor(t)) * 1e9)) % 10**9)
+
+
+def imu_msg(t, w, acc=(0.0, 0.0, -1.0)):
+    return NS(header=NS(stamp=stamp(t)), angular_velocity=NS(x=w[0], y=w[1], z=w[2]),
+              linear_acceleration=NS(x=acc[0], y=acc[1], z=acc[2]))
+
+
+def cloud_msg(p, t_abs, header_t):
+    rec = np.zeros(len(p), sim.XYZIRT)
+    rec["x"], rec["y"], rec["z"] = p.T
+    rec["timestamp"] = t_abs
+    fields = [NS(name=n, offset=o, datatype=d, count=1) for n, o, d in sim.XYZIRT_FIELDS]
+    return NS(header=NS(stamp=stamp(header_t), frame_id="rslidar"), height=1, width=len(p), fields=fields,
+              is_bigendian=False, point_step=26, row_step=26 * len(p), data=rec.tobytes(), is_dense=True)
+
+
+def decode(out):
+    return np.frombuffer(bytes(out.data), dtype=sim.XYZIRT)
+
+
+T_ABS = 1_760_000_000.0
+Q_SIM = [0.707107, 0.707107, 0.0, 0.0]
+
+
+def feed_twist_scan(node, scan=40, imu_shift=0.0):
+    _, pose, _ = sim.profile("twist")
+    p, t, _, gt = sim.simulate_scan(pose, scan, np.random.default_rng(0), 0.0)
+    ti = np.arange(t.min() - 1.5, t.max() + 0.02, 0.005)
+    w_imu = sim.R_LIDAR_FROM_IMU.inv().apply(sim.body_rate(pose, ti))
+    acc = sim.R_LIDAR_FROM_IMU.inv().apply([0.0, 0.0, 1.0])
+    for tk, wk in zip(ti, w_imu):
+        node.on_imu(imu_msg(T_ABS + tk + imu_shift, wk, acc))
+    node.on_cloud(cloud_msg(p, T_ABS + t, T_ABS + t.min()))   # header = FIRST point, like ts_first_point: true
+    return p, t, gt
+
+
+def test_node_deskews_and_stamps_scan_end(monkeypatch):
+    node, pub, logs = load_node(monkeypatch, imu_to_cloud_quat_xyzw=Q_SIM, odom_topic="")
+    p, t, gt = feed_twist_scan(node)
+    assert len(pub) == 1
+    out = decode(pub[0])
+    xyz = np.stack([out["x"], out["y"], out["z"]], axis=1).astype(float)
+    assert rms(xyz, gt) < 0.005 < rms(p, gt)
+    st = pub[0].header.stamp
+    assert st.sec + st.nanosec * 1e-9 == pytest.approx(T_ABS + t.max(), abs=1e-6)   # re-stamped at scan end
+    assert np.array_equal(out["timestamp"], T_ABS + t)                                # other fields untouched
+    assert not [m for lvl, m in logs if lvl == "ERROR"]
+
+
+def test_node_passes_scan_through_when_clocks_differ(monkeypatch):
+    node, pub, logs = load_node(monkeypatch, imu_to_cloud_quat_xyzw=Q_SIM, odom_topic="")
+    p, _, _ = feed_twist_scan(node, imu_shift=-100.0)       # IMU on a different clock
+    out = decode(pub[0])
+    assert np.allclose(np.stack([out["x"], out["y"], out["z"]], axis=1), p, atol=1e-5)
+    assert any("Clocks differ" in m for lvl, m in logs if lvl == "ERROR")
+
+
+def test_node_rejects_bad_point_times(monkeypatch):
+    node, pub, logs = load_node(monkeypatch, imu_to_cloud_quat_xyzw=Q_SIM, odom_topic="")
+    p = np.ones((10, 3))
+    node.on_cloud(cloud_msg(p, T_ABS + np.linspace(0, 5, 10), T_ABS))   # 5 s "scan"
+    assert len(pub) == 1 and any("span" in m for lvl, m in logs if lvl == "ERROR")
+
+
+def test_node_odometry_interpolation_and_glitch_rejection(monkeypatch):
+    node, pub, logs = load_node(monkeypatch, imu_to_cloud_quat_xyzw=Q_SIM, odom_topic="/odom")
+
+    def odom(t, vx):
+        return NS(header=NS(stamp=stamp(T_ABS + t)), child_frame_id="base_link",
+                  twist=NS(twist=NS(linear=NS(x=vx, y=0.0, z=0.0))),
+                  pose=NS(pose=NS(position=NS(x=0.0, y=0.0, z=0.0), orientation=NS(x=0.0, y=0.0, z=0.0, w=1.0))))
+    node.on_odom(odom(0.0, 1.0))
+    node.on_odom(odom(0.1, 2.0))
+    node.on_odom(odom(0.2, 99.0))                            # glitch: ignored
+    v, frame = node.odom_velocity(T_ABS + 0.05)
+    assert v[0] == pytest.approx(1.5) and frame == "base_link"
+    assert node.odom_velocity(T_ABS + 5.0) is None            # stale
+    assert any("Ignoring odometry" in m for lvl, m in logs if lvl == "WARN")
+
+
+def test_node_warns_about_placeholder_quaternion(monkeypatch):
+    _, _, logs = load_node(monkeypatch)
+    assert any("placeholder" in m for lvl, m in logs if lvl == "WARN")

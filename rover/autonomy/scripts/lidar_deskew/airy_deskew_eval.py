@@ -55,7 +55,8 @@ except ImportError:  # pragma: no cover
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from deskew_core import (axes_to_quat, cloud_to_struct, deskew_scan, fast_lio_extrinsic,  # noqa: E402
-                         struct_time_field, struct_xyz, to_absolute_seconds)
+                         nearest_axis_rotation, solve_rotation, struct_time_field, struct_xyz,
+                         to_absolute_seconds)
 
 G = 9.80665
 LOST_INLIERS = 0.2  # fraction of scan points within 10 cm of the map below which tracking is "lost"
@@ -602,29 +603,220 @@ def make_plots(rows, scans, variants, ref_pts, out, a):
 
 
 # --------------------------------------------------------------------------------------
-# axes: turn the physical axis check into the IMU->lidar quaternion
+# axes / calibrate: the IMU->lidar rotation, by hand or from data
 # --------------------------------------------------------------------------------------
+def fmt_float(v):
+    """Always a float literal: ROS 2 rejects double arrays that mix 0 and 0.0."""
+    s = f"{v:.6g}" if abs(v) > 1e-9 else "0.0"
+    return s if any(c in s for c in ".en") else s + ".0"
+
+
+def print_extrinsics(q, sensor_origin, imu_time_offset=None):
+    R = Rotation.from_quat(q).as_matrix()
+    qs = " ".join(fmt_float(v) for v in q)
+    ql = ", ".join(fmt_float(v) for v in q)
+    print("IMU -> lidar (cloud frame) rotation matrix:\n"
+          + "\n".join("  [" + " ".join(f"{v:+.3f}" for v in row) + "]" for row in np.round(R, 6) + 0.0))
+    print(f"\nQuaternion [qx qy qz qw]: {qs}")
+    print(f"\nconfig/lidar_deskew.yaml (rover node):\n    imu_to_cloud_quat_xyzw: [{ql}]"
+          + (f"\n    imu_time_offset: {fmt_float(round(imu_time_offset, 4))}" if imu_time_offset is not None else ""))
+    print(f"\nairy_rko_lio.yaml:\n  extrinsic_imu2base_quat_xyzw_xyz:   [{ql},  0.0, 0.0, 0.0]")
+    R_fl, T_fl = fast_lio_extrinsic(q, sensor_origin)
+    print("\nFAST-LIO2 mapping section (LiDAR pose in the IMU frame = inverse of the above):"
+          f"\n    extrinsic_T: [ {', '.join(fmt_float(v) for v in T_fl)} ]"
+          f"\n    extrinsic_R: [ {', '.join(fmt_float(v) for v in R_fl.reshape(-1))} ]"
+          + (f"\n    (common) time_offset_lidar_to_imu: {fmt_float(round(-imu_time_offset, 4))}"
+             if imu_time_offset is not None else ""))
+    print(f"\nairy_deskew_eval.py evaluate ... --imu-to-lidar-quat {qs}")
+
+
 def cmd_axes(a):
     try:
         q = axes_to_quat(a.up, a.x_down)
     except ValueError as e:
         raise SystemExit(str(e))
-    R = Rotation.from_quat(q).as_matrix()
-    def fmt(v):  # always a float literal: ROS 2 rejects double arrays that mix 0 and 0.0
-        s = f"{v:.6g}" if abs(v) > 1e-9 else "0.0"
-        return s if any(c in s for c in ".en") else s + ".0"
-    qs = " ".join(fmt(v) for v in q)
-    ql = ", ".join(fmt(v) for v in q)
-    print("IMU -> lidar (cloud frame) rotation matrix:\n"
-          + "\n".join("  [" + " ".join(f"{v:+.0f}" for v in row) + "]" for row in np.round(R, 6) + 0.0))
-    print(f"\nQuaternion [qx qy qz qw]: {qs}")
-    print(f"\nconfig/lidar_deskew.yaml (rover node):\n    imu_to_cloud_quat_xyzw: [{ql}]")
-    print(f"\nairy_rko_lio.yaml:\n  extrinsic_imu2base_quat_xyzw_xyz:   [{ql},  0.0, 0.0, 0.0]")
-    R_fl, T_fl = fast_lio_extrinsic(q, a.sensor_origin)
-    print("\nFAST-LIO2 mapping section (LiDAR pose in the IMU frame = inverse of the above):"
-          f"\n    extrinsic_T: [ {', '.join(fmt(v) for v in T_fl)} ]"
-          f"\n    extrinsic_R: [ {', '.join(fmt(v) for v in R_fl.reshape(-1))} ]")
-    print(f"\nairy_deskew_eval.py evaluate ... --imu-to-lidar-quat {qs}")
+    print_extrinsics(q, a.sensor_origin)
+
+
+def _register_pair(s0, s1, R_li, off, gyro_I, w_I, imu_t):
+    """Deskew two consecutive scans with (R_li, off) when R_li is given, then ICP scan 1 onto scan 0.
+    Returns (rotvec of scan-1 frame in scan-0 frame, p90 fit error m, inlier fraction) or None."""
+    if R_li is not None:
+        w_c = R_li.apply(w_I)
+        t_c = imu_t + off
+        pts = []
+        for s in (s0, s1):
+            m = (t_c >= s["t_start"] - 0.02) & (t_c <= s["t_end"] + 0.02)
+            p, _, _ = deskew_scan(s["xyz"], s["t"], t_c[m], w_c[m], t_ref=s["t_end"])
+            pts.append(voxel_down(p, 0.1))
+        ref, src = pts
+        rel = (gyro_I.at(np.array([s0["t_end"] - off])).inv() * gyro_I.at(np.array([s1["t_end"] - off])))[0]
+        T0 = np.eye(4)
+        T0[:3, :3] = (R_li * rel * R_li.inv()).as_matrix()
+    else:
+        ref, src = voxel_down(s0["xyz"], 0.1), voxel_down(s1["xyz"], 0.1)
+        T0 = np.eye(4)
+    if len(ref) < 200 or len(src) < 200:
+        return None
+    tree = cKDTree(ref)
+    nrm, planarity = estimate_normals(ref, tree, k=12)
+    good = planarity > 0.3
+    ref, nrm = ref[good], nrm[good]
+    tree = cKDTree(ref)
+    T = icp_point_to_plane(src, ref, nrm, tree, T0, iters=30, gate_start=0.6, gate_end=0.15)
+    err, inl = fit_error(src, T, ref, nrm, tree)
+    return Rotation.from_matrix(T[:3, :3]).as_rotvec(), err, inl
+
+
+def cmd_calibrate(a):
+    """Estimate the IMU->lidar rotation and the IMU time offset from a recording.
+
+    rotation: the rotation between consecutive scans (ICP) must equal the gyro's rotation over the same interval,
+              rotated into the lidar frame (Wahba), plus 'gravity points up the cloud's +z' at the still start.
+    offset:   deskewing with the right IMU time offset makes consecutive scans line up best (sharpest fit).
+    """
+    bag = Path(a.bag)
+    imu = read_imu(bag, a.imu_topic)
+    still = imu.t <= imu.t[0] + a.ref_seconds
+    bias = imu.gyro[still].mean(axis=0)
+    g_imu = imu.accel[still].mean(axis=0)
+    g_imu /= np.linalg.norm(g_imu)
+    gyro_I = GyroOrientation(imu, Rotation.identity(), bias)        # orientation of the IMU frame
+    w_I = imu.gyro - bias
+    rng = np.random.default_rng(0)
+
+    scans = []
+    with open_reader(bag) as reader:
+        conns = [c for c in reader.connections if c.topic == a.points_topic]
+        if not conns:
+            raise SystemExit(f"No {a.points_topic} in bag.")
+        for i, (conn, _, raw) in enumerate(reader.messages(connections=conns)):
+            if i >= a.max_scans:
+                break
+            m = reader.deserialize(raw, conn.msgtype)
+            xyz, t_raw, _, _ = cloud_to_arrays(m)
+            if t_raw is None:
+                raise SystemExit("Point clouds have no per-point time field (need XYZIRT).")
+            t, _ = to_absolute_seconds(t_raw, stamp_to_sec(m.header.stamp))
+            keep = range_filter(xyz, a.min_range, a.max_range) & np.isfinite(t)
+            hi = float(np.nanmax(t))
+            xyz, t = xyz[keep], t[keep]
+            if len(t) > 20000:  # keep memory bounded on the full Airy
+                sel = np.sort(rng.choice(len(t), 20000, replace=False))
+                xyz, t = xyz[sel], t[sel]
+            scans.append(dict(xyz=xyz, t=t, t_start=float(t.min()), t_end=hi))
+    print(f"Read {len(scans)} scans, {len(imu.t)} IMU samples; gyro bias {np.round(bias, 4).tolist()} rad/s")
+
+    pairs = [k for k in range(len(scans) - 1)
+             if scans[k + 1]["t_end"] - scans[k]["t_end"] < 0.15
+             and a.min_rate <= gyro_I.mean_rate(scans[k]["t_end"], scans[k + 1]["t_end"])[1] <= a.max_rate]
+    print(f"Scan pairs turning {a.min_rate}-{a.max_rate} rad/s: {len(pairs)}")
+    if len(pairs) < 10:
+        raise SystemExit("Not enough motion. Record a calibration run: 3 s still, then tip forward/back, side to "
+                         "side and twist (each ~4 s, about 1 rad/s), then 3 s still.")
+
+    def solve_R(meas, off, time_key):
+        """Wahba over pairs: meas = {k: (rotvec_lidar, err, inlier)}; gyro interval between scans' time_key."""
+        ks = [k for k, r in meas.items() if r is not None and r[2] > 0.5]
+        if len(ks) < 8:
+            return None
+        phi_L = np.array([meas[k][0] for k in ks])
+        t0 = np.array([scans[k][time_key] for k in ks]) - off
+        t1 = np.array([scans[k + 1][time_key] for k in ks]) - off
+        phi_I = (gyro_I.at(t0).inv() * gyro_I.at(t1)).as_rotvec()
+        A, B, w = list(phi_L), list(phi_I), [1.0] * len(ks)
+        if not a.no_gravity:  # the still IMU's 'up' must map to the cloud's +z
+            scale = float(np.median(np.linalg.norm(phi_L, axis=1)))
+            A.append(np.array([0.0, 0.0, scale]))
+            B.append(g_imu * scale)
+            w.append(0.5 * len(ks))
+        R, obs = solve_rotation(np.array(A), np.array(B), np.array(w))
+        res = np.degrees(np.linalg.norm(phi_L - R.apply(phi_I), axis=1))
+        return R, obs, float(np.sqrt(np.mean(res ** 2))), len(ks)
+
+    # 1) rough rotation from raw scans: a raw scan is roughly in its mid-scan frame
+    for s in scans:
+        s["t_mid"] = 0.5 * (s["t_start"] + s["t_end"])
+    raw = {k: _register_pair(scans[k], scans[k + 1], None, 0.0, gyro_I, w_I, imu.t) for k in pairs}
+    sol = solve_R(raw, 0.0, "t_mid")
+    if sol is None:
+        raise SystemExit("ICP did not converge on enough scan pairs (needs walls/structure around the lidar).")
+    R = sol[0]
+    if sol[1] < a.min_observability:
+        _calib_unobservable(sol[1])
+        return
+
+    # 2) time offset: deskew pairs with each candidate offset; the right one makes them line up best.
+    #    Uses the pairs with the largest angular acceleration (that's where a wrong offset shows).
+    acc = {k: np.linalg.norm(np.diff(np.stack([np.array([np.interp(scans[j]["t_end"], imu.t, w_I[:, c])
+                                                         for c in range(3)]) for j in (k, k + 1)]), axis=0))
+           for k in pairs}
+    sharp = sorted(pairs, key=lambda k: -acc[k])[:a.offset_pairs]
+
+    def sharpness(off):
+        r = [_register_pair(scans[k], scans[k + 1], R, off, gyro_I, w_I, imu.t) for k in sharp]
+        return float(np.mean([x[1] for x in r if x is not None and np.isfinite(x[1])]))
+
+    grid = np.arange(-a.max_offset, a.max_offset + 1e-9, 0.005)
+    errs = np.array([sharpness(o) for o in grid])
+    j = int(np.argmin(errs))
+    fine = np.arange(grid[j] - 0.004, grid[j] + 0.0041, 0.001)
+    ferrs = np.array([sharpness(o) for o in fine])
+    j = int(np.argmin(ferrs))
+    off = fine[j]
+    if 0 < j < len(fine) - 1:  # parabola through the minimum
+        y0, y1, y2 = ferrs[j - 1:j + 2]
+        den = y0 - 2 * y1 + y2
+        if den > 0:
+            off += 0.001 * 0.5 * (y0 - y2) / den
+    off = float(off)
+    contrast = (errs.max() - errs.min()) / max(errs.min(), 1e-9)
+
+    # 3) final rotation from deskewed scans at that offset (now each scan is in its end frame)
+    desk = {k: _register_pair(scans[k], scans[k + 1], R, off, gyro_I, w_I, imu.t) for k in pairs}
+    sol = solve_R(desk, off, "t_end") or sol
+    R, obs, rms, n = sol
+    if obs < a.min_observability:
+        _calib_unobservable(obs)
+        return
+    snapped, snap_deg = nearest_axis_rotation(R)
+
+    print(f"\nScan pairs used: {n}   residual RMS {rms:.2f} deg per 0.1 s   observability {obs:.2f}")
+    print(f"IMU time offset (add to IMU stamps): {1e3 * off:+.1f} ms   "
+          f"(fit error {1e2 * errs.min():.2f}..{1e2 * errs.max():.2f} cm over +-{1e3 * a.max_offset:.0f} ms)")
+    print(f"Estimate is {snap_deg:.1f} deg from the nearest axis-aligned mounting")
+    verdicts = []
+    if rms > 1.0:
+        verdicts.append(("WARN", f"Large residual ({rms:.1f} deg): check timestamps (inspect) or use slower motion."))
+    q = (snapped if snap_deg < a.snap_deg else R).as_quat()
+    q = -q if q[3] < 0 else q
+    if snap_deg < a.snap_deg:
+        verdicts.append(("OK", f"Using the axis-aligned mounting ({snap_deg:.1f} deg away, below --snap-deg {a.snap_deg})."))
+    else:
+        verdicts.append(("WARN", f"Estimate is {snap_deg:.1f} deg from any axis-aligned mounting; using it as is."))
+    if contrast < 0.05:
+        verdicts.append(("WARN", "Time offset is poorly determined (fit barely changes with it): use faster, jerkier "
+                                 "motion, or leave imu_time_offset at 0."))
+    elif abs(off) > 0.002:
+        verdicts.append(("WARN", f"IMU clock offset {1e3 * off:+.1f} ms: put imu_time_offset in config/lidar_deskew.yaml."))
+    else:
+        verdicts.append(("OK", f"IMU and lidar clocks agree within {1e3 * abs(off):.1f} ms."))
+    if a.imu_to_lidar_quat is not None:
+        diff = np.degrees((Rotation.from_quat(a.imu_to_lidar_quat).inv() * Rotation.from_quat(q)).magnitude())
+        verdicts.append(("OK" if diff < 3 else "FAIL",
+                         f"Axis check quaternion is {diff:.1f} deg from this calibration"
+                         + ("." if diff < 3 else ": they disagree. Redo the axis check.")))
+    print("\n=== Verdict")
+    for level, text in verdicts:
+        print(f"[{level:4s}] {text}")
+    print()
+    print_extrinsics(q, a.sensor_origin, imu_time_offset=off)
+
+
+def _calib_unobservable(obs):
+    print(f"\n=== Verdict\n[FAIL] Observability {obs:.2f}: the run turned about one axis only (e.g. just twisting), so "
+          "the rotation about that axis can't be found. No quaternion printed. Record a calibration run: 3 s still, "
+          "tip forward/back ~4 s, side to side ~4 s, twist ~4 s, 3 s still (about 1 rad/s, structured room).")
 
 
 # --------------------------------------------------------------------------------------
@@ -675,6 +867,25 @@ def main():
                     help="Airy optical centre in the published cloud frame; = the rslidar_sdk transform x y z if "
                          "ENABLE_TRANSFORM is ON (only used for FAST-LIO's extrinsic_T)")
     sp.set_defaults(func=cmd_axes)
+
+    sp = sub.add_parser("calibrate", help="IMU->lidar rotation and IMU time offset estimated from a recording")
+    common(sp)
+    sp.add_argument("--min-rate", type=float, default=0.15, help="use scan pairs turning at least this fast (rad/s)")
+    sp.add_argument("--max-rate", type=float, default=1.8, help="and at most this fast (rad/s)")
+    sp.add_argument("--max-offset", type=float, default=0.03, help="search IMU time offsets within +-this (s)")
+    sp.add_argument("--offset-pairs", type=int, default=30, help="scan pairs used for the time-offset search")
+    sp.add_argument("--min-observability", type=float, default=0.05,
+                    help="refuse to give a rotation below this (second/first singular value)")
+    sp.add_argument("--snap-deg", type=float, default=3.0,
+                    help="use the nearest axis-aligned mounting if the estimate is within this many degrees")
+    sp.add_argument("--no-gravity", action="store_true",
+                    help="do not assume the cloud's +z pointed up during the still start")
+    sp.add_argument("--imu-to-lidar-quat", type=float, nargs=4, default=None, metavar=("QX", "QY", "QZ", "QW"),
+                    help="the axis-check result, to cross-check")
+    sp.add_argument("--min-range", type=float, default=0.5)
+    sp.add_argument("--max-range", type=float, default=30.0)
+    sp.add_argument("--sensor-origin", type=float, nargs=3, default=[0.0, 0.0, 0.0], metavar=("X", "Y", "Z"))
+    sp.set_defaults(func=cmd_calibrate)
 
     a = p.parse_args()
     a.func(a)

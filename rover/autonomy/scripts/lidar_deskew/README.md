@@ -8,7 +8,8 @@ comes from the Airy's built-in IMU, and translation from the rover's odometry.
 |---|---|
 | `lidar_deskew_node.py` | ROS 2 node for the rover: `/rslidar_points` + `/rslidar_imu_data` (+ odometry) → `/rslidar_points_deskewed` |
 | `deskew_core.py` | The math (no ROS). The node, the evaluator and the unit tests all run this same code |
-| `airy_deskew_eval.py` | Offline tool on rosbags: `inspect` (sanity checks), `axes` (IMU→lidar rotation), `evaluate` (scores the deskew) |
+| `airy_deskew_eval.py` | Offline tool on rosbags: `inspect` (sanity checks), `calibrate` (IMU→lidar rotation + IMU time offset from a recording), `axes` (the same rotation from the manual axis check), `evaluate` (scores the deskew) |
+| `INTEGRATION.md` | **Rover bring-up checklist**: calibrate, lever arm, launch, expected logs, troubleshooting, wiring consumers |
 | `imu_g_to_si.py` | Republishes the IMU in m/s² on `/rslidar_imu_si` (only RKO-LIO needs this) |
 | `make_sim_bag.py` | Builds a fake Airy bag (room + spinning lidar + IMU + odometry) to test everything without hardware |
 | `../../tests/test_lidar_deskew.py` | Unit tests (`python -m pytest rover/autonomy/tests/test_lidar_deskew.py`) |
@@ -52,8 +53,10 @@ so set `odom_topic`.
 1. rslidar_sdk: `ENABLE_IMU_DATA_PARSE ON`, `POINT_TYPE XYZIRT`, `use_lidar_clock: true`
    (see *Lidar Slides → IMU Setup*).
 2. `colcon build --packages-select rover && source install/setup.bash`
-3. **IMU axis check (required).** The Airy driver does not publish the rotation from its IMU to the lidar, and
-   a wrong rotation makes the cloud *worse* than not deskewing. Do this check on the cloud exactly as
+3. **IMU→lidar rotation (required).** The Airy driver does not publish the rotation from its IMU to the lidar,
+   and a wrong rotation makes the cloud *worse* than not deskewing. The easiest way is from a 20 s recording:
+   `ros2 run rover airy_deskew_eval.py calibrate <bag>`, which also finds the IMU time offset (see
+   `INTEGRATION.md`). The manual axis check below is the cross-check. Do this check on the cloud exactly as
    rslidar_sdk publishes it, with the same driver transform you drive with:
    1. Find the cloud's +x side: in a Foxglove top view, hold a box next to the lidar, and see which side it
       appears on at positive x.

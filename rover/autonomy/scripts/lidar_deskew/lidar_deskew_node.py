@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import array
 import time
+from collections import deque
 
 import numpy as np
 import rclpy
@@ -71,10 +72,12 @@ class LidarDeskewNode(Node):
         if np.any(init_bias):
             self.bias.bias, self.bias.has_bias = init_bias, True
         reliable_out = bool(p("publish_reliable", True).value)
+        self.max_speed = float(p("max_speed", 10.0).value)       # m/s; faster odometry is treated as a glitch
+        self.max_scan_span = float(p("max_scan_span", 0.3).value)  # s; longer first-to-last point = bad timestamps
 
         self.imu = ImuBuffer(seconds=3.0)
         self.pending: list = []
-        self.odom = None  # (stamp, v_base(3), child_frame)
+        self.odom = deque(maxlen=200)  # (stamp, v_base(3), child_frame), ~2-4 s of odometry
         self._prev_pose = None
         self._base_cache: dict = {}
         self.stats = dict(n=0, ms=0.0, w_max=0.0, passthrough=0, odom_used=0)
@@ -100,6 +103,9 @@ class LidarDeskewNode(Node):
             f"{self.cloud_topic} + {self.imu_topic}"
             + (f" + {self.odom_topic}" if self.odom_topic else " (rotation only)")
             + f" -> {self.out_topic}; imu_to_cloud_quat={np.round(self.R_ci.as_quat(), 4).tolist()}, stamp_at={self.stamp_at}")
+        if self.R_ci.magnitude() < 1e-6:
+            self.get_logger().warn("imu_to_cloud_quat_xyzw is the identity placeholder. Confirm it with the axis check or "
+                                   "`airy_deskew_eval.py calibrate`: a wrong value makes the cloud worse, not better.")
 
     # ------------------------------------------------------------------ inputs
     def on_imu(self, msg: Imu):
@@ -123,7 +129,28 @@ class LidarDeskewNode(Node):
             # Some sources (e.g. FAST-LIO /Odometry) leave twist empty: differentiate the pose instead.
             v = rot.inv().apply((pos - self._prev_pose[1]) / (t - self._prev_pose[0]))
         self._prev_pose = (t, pos)
-        self.odom = (t, v, msg.child_frame_id)
+        if not np.all(np.isfinite(v)) or np.linalg.norm(v) > self.max_speed:
+            self.get_logger().warn(f"Ignoring odometry velocity {np.round(v, 2).tolist()} m/s from {self.odom_topic}.",
+                                   throttle_duration_sec=5.0)
+            return
+        if self.odom and t <= self.odom[-1][0]:
+            return
+        self.odom.append((t, v, msg.child_frame_id))
+
+    def odom_velocity(self, t_query: float):
+        """Base velocity interpolated at t_query, or None if odometry is missing/stale."""
+        if not self.odom:
+            return None
+        ts = np.fromiter((o[0] for o in self.odom), float, len(self.odom))
+        j = int(np.argmin(np.abs(ts - t_query)))
+        if abs(ts[j] - t_query) > self.odom_max_age:
+            return None
+        if len(ts) > 1 and ts[0] <= t_query <= ts[-1]:
+            vs = np.array([o[1] for o in self.odom])
+            v = np.array([np.interp(t_query, ts, vs[:, k]) for k in range(3)])
+        else:
+            v = self.odom[j][1]
+        return v, self.odom[j][2]
 
     def on_cloud(self, msg: PointCloud2):
         try:
@@ -141,11 +168,18 @@ class LidarDeskewNode(Node):
                                     "POINT_TYPE XYZIRT. Passing scans through unchanged.", throttle_duration_sec=10.0)
             self.publish(msg, arr, hdr)
             return
+        finite = np.isfinite(t)
+        if finite.any() and np.ptp(t[finite]) > self.max_scan_span:
+            self.get_logger().error(f"Point times span {np.ptp(t[finite]):.2f} s in one scan (expected ~0.1 s): the "
+                                    "'timestamp' field is not what this node expects. Passing scans through unchanged.",
+                                    throttle_duration_sec=10.0)
+            self.publish(msg, arr, hdr)
+            return
         self.pending.append((msg, arr, t, hdr, time.monotonic()))
         if len(self.pending) > 5:  # never build up latency
-            m, a_, _, h, _ = self.pending.pop(0)
+            m, a_, t_, h, _ = self.pending.pop(0)
             self.stats["passthrough"] += 1
-            self.publish(m, a_, h)
+            self.publish(m, a_, self.ref_time(t_, h))
         self.try_process()
 
     # ------------------------------------------------------------------ processing
@@ -173,6 +207,7 @@ class LidarDeskewNode(Node):
             finite = np.isfinite(t)
             if not finite.any():
                 self.pending.pop(0)
+                self.stats["passthrough"] += 1
                 self.publish(msg, arr, hdr)
                 continue
             hi = float(t[finite].max())
@@ -181,26 +216,48 @@ class LidarDeskewNode(Node):
             self.pending.pop(0)
             self.process(msg, arr, t, hdr)
 
+    def ref_time(self, t, hdr):
+        """The time every published scan is stamped with (deskewed or passed through), so stamps stay consistent."""
+        finite = np.isfinite(t)
+        if not finite.any():
+            return hdr
+        return {"end": float(t[finite].max()), "start": float(t[finite].min())}.get(self.stamp_at, hdr)
+
     def process(self, msg, arr, t, hdr):
         t0 = time.perf_counter()
         finite = np.isfinite(t)
         lo, hi = float(t[finite].min()), float(t[finite].max())
-        t_ref = {"end": hi, "start": lo}.get(self.stamp_at, hdr)
+        t_ref = self.ref_time(t, hdr)
         if not self.imu.t:
             self.get_logger().warn(f"No IMU on {self.imu_topic}; publishing scans unchanged.", throttle_duration_sec=5.0)
             self.stats["passthrough"] += 1
-            self.publish(msg, arr, hdr)
+            self.publish(msg, arr, t_ref)
             return
         t_imu, w_raw = self.imu.window(min(lo, t_ref), max(hi, t_ref))
+        gap_to_scan = max(t_imu[0] - lo, hi - t_imu[-1], 0.0)
+        if gap_to_scan > 0.1:
+            lag = self.imu.latest - hi
+            self.get_logger().error(
+                f"IMU does not cover this scan (newest IMU is {lag:+.3f} s from the scan end). "
+                + ("Clocks differ: set use_lidar_clock: true in rslidar.yaml, or imu_time_offset."
+                   if abs(lag) > 1.0 else "IMU stalled or dropped.")
+                + " Publishing scans unchanged.", throttle_duration_sec=5.0)
+            self.stats["passthrough"] += 1
+            self.publish(msg, arr, t_ref)
+            return
+        if len(t_imu) > 1 and np.diff(t_imu).max() > 0.05:
+            self.get_logger().warn(f"IMU gap of {1e3 * np.diff(t_imu).max():.0f} ms inside a scan (expected 5 ms at "
+                                   "200 Hz); the rate is held across it.", throttle_duration_sec=5.0)
         w_c = self.R_ci.apply(w_raw - self.bias.bias)
 
         v_lin, b = None, self.rot_center
         if self.odom_topic:
-            if self.odom is not None and abs(self.odom[0] - t_ref) < self.odom_max_age:
-                ext = self.base_extrinsic(msg.header.frame_id, self.odom[2])
+            od = self.odom_velocity(0.5 * (lo + hi))
+            if od is not None:
+                ext = self.base_extrinsic(msg.header.frame_id, od[1])
                 if ext is not None:
                     R_cb, b = ext
-                    v_lin = R_cb.apply(self.odom[1])
+                    v_lin = R_cb.apply(od[0])
                     self.stats["odom_used"] += 1
             else:
                 self.get_logger().warn(f"Odometry on {self.odom_topic} is missing or older than {self.odom_max_age} s; "

@@ -6,12 +6,12 @@ lidar_deskew:
     imu_topic: /rslidar_imu_data            # Airy built-in IMU; g units are fine (only the gyro is used)
     output_topic: /rslidar_points_deskewed  # same fields + frame as the input, x/y/z corrected
 
-    # IMU -> cloud rotation [qx, qy, qz, qw]. MUST be measured: run the axis check on the rover with the cloud
-    # exactly as rslidar_sdk publishes it (driver transform included), then
-    #   python3 airy_deskew_eval.py axes --up=<axis> --x-down=<axis>
+    # IMU -> cloud rotation [qx, qy, qz, qw]. MUST be measured on the cloud exactly as rslidar_sdk publishes it
+    # (driver transform included):  ros2 run rover airy_deskew_eval.py calibrate <bag>   (see INTEGRATION.md)
+    # or the manual axis check:     ros2 run rover airy_deskew_eval.py axes --up=<axis> --x-down=<axis>
     # Identity is only a placeholder. A wrong value makes the cloud WORSE than not deskewing.
     imu_to_cloud_quat_xyzw: [0.0, 0.0, 0.0, 1.0]
-    imu_time_offset: 0.0                    # s added to IMU stamps (0 when use_lidar_clock: true)
+    imu_time_offset: 0.0                    # s added to IMU stamps; `calibrate` measures it
     stamp_at: end                           # end | start | header: which time the scan is moved to
 
     # Translation (rover driving). Velocity of the odometry child frame (base_link), lever arm from TF.
@@ -33,4 +33,6 @@ lidar_deskew:
     initial_gyro_bias: [0.0, 0.0, 0.0]      # rad/s, IMU frame; optional starting value
 
     imu_wait_timeout: 0.05                  # s to wait for IMU covering the scan end
+    max_speed: 10.0                         # m/s; faster odometry is ignored as a glitch
+    max_scan_span: 0.3                      # s; a longer first-to-last point time means bad timestamps -> pass through
     publish_reliable: true                  # reliable/keep-last matched Patchwork++ best (Lidar Slides, QoS)

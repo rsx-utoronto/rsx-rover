@@ -175,15 +175,30 @@ def integrate_track(t_imu: np.ndarray, w_imu: np.ndarray, t_lo: float, t_hi: flo
 
 
 def deskew_points(xyz: np.ndarray, t: np.ndarray, track: Track, t_ref: float) -> np.ndarray:
-    """Move every point into the cloud frame at time t_ref. NaN points stay NaN."""
-    tq = np.round((np.asarray(t, float) - track.t[0]) / TIME_QUANTUM)
-    ut, inv = np.unique(tq, return_inverse=True)
+    """Move every point into the cloud frame at time t_ref. NaN points stay NaN.
+
+    Points closer in time than TIME_QUANTUM share one pose. The Airy fires whole columns at once and publishes
+    them in time order (~1800 distinct times per scan), so the shared poses are found in O(N) without sorting;
+    unordered clouds fall back to np.unique.
+    """
+    tq = np.rint((np.asarray(t, float) - track.t[0]) * (1.0 / TIME_QUANTUM))
+    step = np.diff(tq)
+    if len(tq) and np.all(step >= 0):                       # time-ordered (rslidar_sdk): run-length groups
+        starts = np.empty(len(tq), bool)
+        starts[0] = True
+        np.greater(step, 0, out=starts[1:])
+        ut = tq[starts]
+        counts = np.diff(np.append(np.flatnonzero(starts), len(tq)))
+        expand = lambda a: np.repeat(a, counts, axis=0)  # noqa: E731
+    else:
+        ut, inv = np.unique(tq, return_inverse=True)
+        expand = lambda a: a[inv]  # noqa: E731
     rot, pos = track.at(track.t[0] + ut * TIME_QUANTUM)
     rot_ref, pos_ref = track.at(np.array([t_ref]))
     ref_inv = rot_ref.inv()
     m = (ref_inv * rot).as_matrix()                          # (U,3,3)
     d = ref_inv.apply(pos - pos_ref)                         # (U,3)
-    return np.einsum("nij,nj->ni", m[inv], xyz) + d[inv]
+    return np.einsum("nij,nj->ni", expand(m), xyz) + expand(d)
 
 
 def deskew_scan(xyz: np.ndarray, t: np.ndarray, t_imu: np.ndarray, w_imu_cloud: np.ndarray,
@@ -230,6 +245,37 @@ def fast_lio_extrinsic(q_cloud_from_imu, sensor_origin_in_cloud=(0.0, 0.0, 0.0))
     R_ic = R_ci.inv()
     T = R_ic.apply(-np.asarray(sensor_origin_in_cloud, float))
     return R_ic.as_matrix(), T
+
+
+def solve_rotation(a: np.ndarray, b: np.ndarray, w=None):
+    """Wahba / Kabsch: rotation R minimising sum_i w_i |a_i - R b_i|^2.
+
+    Returns (Rotation, observability). observability = second / first singular value of the weighted
+    cross-covariance: near 0 means all pairs point along one axis, so rotation about that axis is unknown."""
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    w = np.ones(len(a)) if w is None else np.asarray(w, float)
+    B = (w[:, None] * a).T @ b
+    U, S, Vt = np.linalg.svd(B)
+    D = np.diag([1.0, 1.0, np.sign(np.linalg.det(U @ Vt)) or 1.0])
+    return Rotation.from_matrix(U @ D @ Vt), float(S[1] / max(S[0], 1e-12))
+
+
+def nearest_axis_rotation(rot: Rotation):
+    """Closest of the 24 axis-aligned rotations (IMU chips are almost always mounted that way).
+    Returns (Rotation, angle_deg between them)."""
+    best, best_tr = None, -np.inf
+    R = rot.as_matrix()
+    for perm in ((0, 1, 2), (0, 2, 1), (1, 0, 2), (1, 2, 0), (2, 0, 1), (2, 1, 0)):
+        for signs in np.array(np.meshgrid([1, -1], [1, -1], [1, -1])).T.reshape(-1, 3):
+            P = np.zeros((3, 3))
+            P[np.arange(3), perm] = signs
+            if np.linalg.det(P) < 0:
+                continue
+            tr = np.trace(R.T @ P)
+            if tr > best_tr:
+                best, best_tr = P, tr
+    snapped = Rotation.from_matrix(best)
+    return snapped, float(np.degrees((snapped.inv() * rot).magnitude()))
 
 
 class ImuBuffer:

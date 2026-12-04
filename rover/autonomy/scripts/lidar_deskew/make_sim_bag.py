@@ -87,6 +87,14 @@ def profile(name: str):
             tt, _ = _clip_active(t, 12.0)
             return eul(0, 0, np.pi / 2 * (1 - np.cos(2 * np.pi * tt / 12.0))), zero_pos(t)
         return STILL + 12.0 + STILL, pose, False
+    if name == "calib":  # the recommended calibration run: tip forward/back, side to side, then twist
+        def pose(t):
+            tt, on = _clip_active(t, 12.0)
+            ang = np.sin(2 * np.pi * tt / 1.0) * on
+            seg = np.floor(tt / 4.0)
+            return eul(np.where(seg == 1, 0.15 * ang, 0.0), np.where(seg == 0, 0.15 * ang, 0.0),
+                       np.where(seg >= 2, 0.25 * ang, 0.0)), zero_pos(t)
+        return STILL + 12.0 + STILL, pose, False
     if name == "still":
         def pose(t):
             return eul(0, 0, np.zeros(np.atleast_1d(t).size)), zero_pos(t)
@@ -181,10 +189,12 @@ def main():
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("out", type=Path)
-    ap.add_argument("--profile", default="twist", choices=["twist", "rock", "slow", "still", "drive"])
+    ap.add_argument("--profile", default="twist", choices=["twist", "rock", "slow", "still", "drive", "calib"])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--range-noise", type=float, default=0.01, help="1-sigma range noise (m)")
     ap.add_argument("--first-point", action="store_true", help="stamp headers with the first point (ts_first_point: true)")
+    ap.add_argument("--imu-delay", type=float, default=0.0,
+                    help="s added to every IMU stamp (a late IMU clock); the node's imu_time_offset should be minus this")
     a = ap.parse_args()
     rng = np.random.default_rng(a.seed)
     ts = get_typestore(Stores.ROS2_HUMBLE)
@@ -205,10 +215,10 @@ def main():
     a_i = R_il.apply(f_l) / G + rng.normal(0, ACC_NOISE_G, f_l.shape)
     Imu = ts.types["sensor_msgs/msg/Imu"]
     for k, t in enumerate(t_imu):
-        m = Imu(header=header(ts, T0 + t), orientation=Q(x=0.0, y=0.0, z=0.0, w=1.0), orientation_covariance=zeros9,
+        m = Imu(header=header(ts, T0 + t + a.imu_delay), orientation=Q(x=0.0, y=0.0, z=0.0, w=1.0), orientation_covariance=zeros9,
                 angular_velocity=V3(x=w_i[k, 0], y=w_i[k, 1], z=w_i[k, 2]), angular_velocity_covariance=zeros9,
                 linear_acceleration=V3(x=a_i[k, 0], y=a_i[k, 1], z=a_i[k, 2]), linear_acceleration_covariance=zeros9)
-        msgs.append((T0 + t, "/rslidar_imu_data", "sensor_msgs/msg/Imu", m))
+        msgs.append((T0 + t + a.imu_delay, "/rslidar_imu_data", "sensor_msgs/msg/Imu", m))
 
     # Rover odometry (base_link velocity in base_link, like robot_localization / ZED)
     if has_base:
