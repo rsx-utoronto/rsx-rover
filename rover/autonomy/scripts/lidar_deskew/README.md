@@ -33,7 +33,19 @@ For a point measured at time `t`, the node outputs `p_end = R_endᵀ (R(t) p + x
 Measured on simulated bags (`make_sim_bag.py`; the score is the 90th-percentile fit error to a still map, so
 lower is better):
 
-RESULTS_TABLE
+| Run (simulated) | Motion | Raw | This node | Skew removed | Perfect deskew |
+|---|---|---|---|---|---|
+| Twist (T2) | yaw up to 2.4 rad/s | 23.6 cm | 3.3 cm | 99% | — |
+| Rock (T3) | pitch/roll up to 1.3 rad/s | 6.3 cm | 3.5 cm | 86% | 3.5 cm |
+| Rover drive, with odometry | up to 1.6 m/s + steering + bumps | 9.6 cm | 5.0 cm | 68% | 5.0 cm |
+| Rover drive, rotation only | same | 9.6 cm | 6.5 cm | 46% (fails) | 5.0 cm |
+| Rover drive, `ts_first_point: true` | same | 8.9 cm | 4.0 cm | 79% | — |
+| Still (T0) | none | 2.8 cm | 2.8 cm | no change | — |
+
+"Perfect deskew" is the simulator's ground truth. When it scores the same as the node, everything the
+evaluator can measure has been removed; on the rover runs, the remaining error comes from the rover having
+driven away from where the reference map was built. Rotation-only deskew is **not enough on a driving rover**,
+so set `odom_topic`.
 
 ## Setup (once)
 
