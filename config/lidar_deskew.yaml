@@ -1,0 +1,36 @@
+# lidar_deskew_node parameters (rover/autonomy/scripts/lidar_deskew, see README.md there).
+# Launch: ros2 launch rover lidar_deskew.py
+lidar_deskew:
+  ros__parameters:
+    cloud_topic: /rslidar_points            # rslidar_sdk, POINT_TYPE XYZIRT (per-point 'timestamp')
+    imu_topic: /rslidar_imu_data            # Airy built-in IMU; g units are fine (only the gyro is used)
+    output_topic: /rslidar_points_deskewed  # same fields + frame as the input, x/y/z corrected
+
+    # IMU -> cloud rotation [qx, qy, qz, qw]. MUST be measured: run the axis check on the rover with the cloud
+    # exactly as rslidar_sdk publishes it (driver transform included), then
+    #   python3 airy_deskew_eval.py axes --up=<axis> --x-down=<axis>
+    # Identity is only a placeholder. A wrong value makes the cloud WORSE than not deskewing.
+    imu_to_cloud_quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+    imu_time_offset: 0.0                    # s added to IMU stamps (0 when use_lidar_clock: true)
+    stamp_at: end                           # end | start | header: which time the scan is moved to
+
+    # Translation (rover driving). Velocity of the odometry child frame (base_link), lever arm from TF.
+    #   /odom/ekf (robot_localization), /zed_node/odom (ZED), /Odometry (FAST-LIO2)  -- "" = rotation only
+    odom_topic: /odom/ekf
+    odom_max_age: 0.5                       # s; older odometry -> rotation-only for that scan
+    base_from_tf: true                      # look up <cloud frame> <- <odom child frame> in TF
+    # Used only when base_from_tf is false (or TF is unavailable):
+    cloud_from_base_quat_xyzw: [0.0, 0.0, 0.0, 1.0]
+    base_origin_in_cloud_xyz: [0.0, 0.0, 0.0]
+
+    # Without odometry: the point assumed not to move = the Airy's optical centre in the cloud frame.
+    # = the x, y, z of the rslidar_sdk transform when ENABLE_TRANSFORM is ON (lidar_jetson_test: [0.0, 0.0, 1.0]).
+    rotation_center_in_cloud_xyz: [0.0, 0.0, 0.0]
+
+    # Gyro bias: re-estimated whenever the IMU is still for bias_window seconds.
+    bias_window: 1.0
+    still_gyro_threshold: 0.03              # rad/s
+    initial_gyro_bias: [0.0, 0.0, 0.0]      # rad/s, IMU frame; optional starting value
+
+    imu_wait_timeout: 0.05                  # s to wait for IMU covering the scan end
+    publish_reliable: true                  # reliable/keep-last matched Patchwork++ best (Lidar Slides, QoS)
