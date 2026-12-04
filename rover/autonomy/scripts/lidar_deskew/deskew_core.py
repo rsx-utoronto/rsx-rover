@@ -87,6 +87,41 @@ def to_absolute_seconds(t_raw: np.ndarray, header: float):
     return t + header, "relative"
 
 
+# FAST-LIO2's Velodyne handler (preprocess.lidar_type: 2) reads PCL fields by name: float x/y/z/intensity, a
+# float32 'time' RELATIVE to the header stamp (timestamp_unit 0 = seconds) and uint16 'ring'. rslidar_sdk's XYZIRT
+# has uint8 intensity and an ABSOLUTE float64 'timestamp', so PCL silently zeroes both and FAST-LIO falls back to
+# guessing point times from the yaw angle, assuming a Velodyne-style clockwise spin. The driver's pitch=pi flip
+# reverses the spin direction in the published frame, so if the Airy spins like a Velodyne the guess runs backwards
+# and FAST-LIO adds skew instead of removing it. Real per-point times avoid the guess altogether.
+VELODYNE_DTYPE = np.dtype({"names": ["x", "y", "z", "intensity", "time", "ring"],
+                           "formats": ["<f4", "<f4", "<f4", "<f4", "<f4", "<u2"],
+                           "offsets": [0, 4, 8, 12, 16, 20], "itemsize": 24})
+VELODYNE_FIELDS = [("x", 0, 7), ("y", 4, 7), ("z", 8, 7), ("intensity", 12, 7), ("time", 16, 7), ("ring", 20, 4)]
+
+
+def to_velodyne_struct(arr: np.ndarray, t_abs: np.ndarray):
+    """rslidar XYZIRT records + absolute point times -> (Velodyne/FAST-LIO records, scan start time).
+
+    Drops points with a non-finite position or time. The latest point is moved to the end of the array,
+    because FAST-LIO only trusts the 'time' field when the last point's time is > 0."""
+    ok = np.isfinite(t_abs) & np.isfinite(arr["x"]) & np.isfinite(arr["y"]) & np.isfinite(arr["z"])
+    src, t = arr[ok], t_abs[ok]
+    out = np.zeros(len(src), VELODYNE_DTYPE)
+    if not len(src):
+        return out, None
+    t0 = float(t.min())
+    for name in ("x", "y", "z"):
+        out[name] = src[name]
+    if "intensity" in src.dtype.names:
+        out["intensity"] = src["intensity"]
+    if "ring" in src.dtype.names:
+        out["ring"] = src["ring"]
+    out["time"] = t - t0
+    last = int(np.argmax(out["time"]))
+    out[[last, -1]] = out[[-1, last]]
+    return out, t0
+
+
 # --------------------------------------------------------------------------------------
 # Gyro bias: re-estimated every time the sensor sits still for `window_s`
 # --------------------------------------------------------------------------------------

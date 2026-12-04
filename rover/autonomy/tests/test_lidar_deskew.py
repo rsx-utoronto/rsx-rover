@@ -178,8 +178,10 @@ import types  # noqa: E402
 from types import SimpleNamespace as NS  # noqa: E402
 
 
-def load_node(monkeypatch, **params):
-    published, logs = [], []
+def load_node(monkeypatch, module="lidar_deskew_node", cls="LidarDeskewNode", out_topic="/rslidar_points_deskewed",
+              **params):
+    pubs, logs = {}, []
+    published = pubs.setdefault(out_topic, [])
 
     class Logger:
         def info(self, m, **k): logs.append(("INFO", m))
@@ -189,10 +191,11 @@ def load_node(monkeypatch, **params):
     class Node:
         def __init__(self, name): self._l = Logger()
         def declare_parameter(self, name, default): return NS(value=params.get(name, default))
-        def create_publisher(self, *a, **k): return NS(publish=published.append)
+        def create_publisher(self, typ, topic, qos): return NS(publish=pubs.setdefault(topic, []).append)
         def create_subscription(self, *a, **k): return None
         def create_timer(self, *a, **k): return None
         def get_logger(self): return self._l
+        def get_clock(self): return NS(now=lambda: Time(seconds=1))
 
     class Time:
         def __init__(self, seconds=0, nanoseconds=0): self.ns = int(seconds) * 10**9 + int(nanoseconds)
@@ -213,14 +216,17 @@ def load_node(monkeypatch, **params):
     mod("rclpy.duration", Duration=lambda **k: None)
     mod("rclpy.time", Time=Time)
     mod("sensor_msgs")
-    mod("sensor_msgs.msg", Imu=object, PointCloud2=PointCloud2)
+    mod("sensor_msgs.msg", Imu=object, PointCloud2=PointCloud2, PointField=lambda **k: NS(**k))
     mod("nav_msgs")
     mod("nav_msgs.msg", Odometry=object)
+    mod("diagnostic_msgs")
+    mod("diagnostic_msgs.msg", DiagnosticArray=lambda: NS(header=NS(stamp=None), status=[]),
+        DiagnosticStatus=lambda **k: NS(**k), KeyValue=lambda **k: NS(**k))
     monkeypatch.setitem(sys.modules, "tf2_ros", None)
-    monkeypatch.delitem(sys.modules, "lidar_deskew_node", raising=False)
-    ldn = importlib.import_module("lidar_deskew_node")
-    node = ldn.LidarDeskewNode()
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    node = getattr(importlib.import_module(module), cls)()
     node.imu_wait = -1.0  # process as soon as a scan arrives (no wall-clock waiting in tests)
+    node.test_pubs = pubs
     return node, published, logs
 
 
@@ -309,3 +315,55 @@ def test_node_odometry_interpolation_and_glitch_rejection(monkeypatch):
 def test_node_warns_about_placeholder_quaternion(monkeypatch):
     _, _, logs = load_node(monkeypatch)
     assert any("placeholder" in m for lvl, m in logs if lvl == "WARN")
+
+
+def test_node_fast_lio_odometry_uses_imu_frame(monkeypatch):
+    node, _, _ = load_node(monkeypatch, imu_to_cloud_quat_xyzw=Q_SIM, odom_topic="/Odometry",
+                           rotation_center_in_cloud_xyz=[0.0, 0.0, 1.0])
+    R, b = node.base_extrinsic("rslidar", "body")            # FAST-LIO child frame: not in TF, it IS the IMU
+    assert np.allclose(R.as_quat(), node.R_ci.as_quat()) and np.allclose(b, [0.0, 0.0, 1.0])
+
+
+def test_node_diagnostics_and_preview(monkeypatch):
+    node, pub, _ = load_node(monkeypatch, imu_to_cloud_quat_xyzw=Q_SIM, odom_topic="", preview_stride=10)
+    level, summary, _ = node.health()
+    assert level == 2 and "No scans" in summary                # nothing deskewed yet -> ERROR
+    p, _, _ = feed_twist_scan(node)
+    assert len(pub) == 1
+    raw = decode(node.test_pubs["~/preview_raw"][0])
+    desk = decode(node.test_pubs["~/preview_deskewed"][0])
+    assert len(raw) == len(desk) == len(p[::10])
+    assert np.allclose(raw["x"], p[::10, 0], atol=1e-5) and not np.allclose(desk["x"], raw["x"], atol=1e-3)
+    node.publish_diagnostics()
+    st = node.test_pubs["/diagnostics"][0].status[0]
+    vals = {kv.key: kv.value for kv in st.values}
+    assert vals["passed_through"] == "0" and float(vals["scans_per_s"]) > 0
+    assert st.level == bytes([1]) and "bias" in st.message      # twisting the whole time: bias not estimated yet
+
+
+def test_velodyne_struct_for_fast_lio():
+    rec = np.zeros(6, sim.XYZIRT)
+    rec["x"], rec["intensity"], rec["ring"] = np.arange(6), 200, np.arange(6)
+    rec["x"][2] = np.nan
+    t = T_ABS + np.array([0.03, 0.0, 0.01, 0.09, 0.05, 0.02])      # not time-ordered
+    out, t0 = dc.to_velodyne_struct(rec, t)
+    assert t0 == T_ABS and len(out) == 5                           # NaN point dropped
+    assert out["time"][-1] == out["time"].max() > 0                # FAST-LIO checks the LAST point's time
+    assert np.allclose(np.sort(out["time"]), [0.0, 0.02, 0.03, 0.05, 0.09], atol=1e-6)
+    assert out.dtype["time"] == np.float32 and out.dtype["intensity"] == np.float32 and out["intensity"][0] == 200
+
+
+def test_rslidar_to_fastlio_node(monkeypatch):
+    node, pub, _ = load_node(monkeypatch, module="rslidar_to_fastlio", cls="RslidarToFastLio",
+                             out_topic="/rslidar_points_fastlio")
+    _, pose, _ = sim.profile("twist")
+    p, t, _, _ = sim.simulate_scan(pose, 40, np.random.default_rng(0), 0.0)
+    node.on_cloud(cloud_msg(p, T_ABS + t, T_ABS + t.max()))         # header at the LAST point (ts_first_point false)
+    out = pub[0]
+    st = out.header.stamp
+    assert st.sec + st.nanosec * 1e-9 == pytest.approx(T_ABS + t.min(), abs=1e-6)   # FAST-LIO: stamp = scan start
+    # read it back the way PCL does in FAST-LIO: by field name/offset
+    rec = dc.cloud_to_struct(out)
+    assert set(rec.dtype.names) == {"x", "y", "z", "intensity", "time", "ring"} and out.point_step == 24
+    assert np.allclose(np.sort(rec["time"]), np.sort(t - t.min()), atol=1e-6)
+    assert rec["time"][-1] == rec["time"].max()

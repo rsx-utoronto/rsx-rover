@@ -10,6 +10,9 @@ Subscribes
 Publishes
   output_topic (sensor_msgs/PointCloud2) same fields/frame as the input, x/y/z corrected,
                stamped at the reference time (scan end by default).    default /rslidar_points_deskewed
+  /diagnostics (diagnostic_msgs/DiagnosticArray, 1 Hz) health for Foxglove's Diagnostics panel / rqt_robot_monitor
+  ~/preview_raw, ~/preview_deskewed (PointCloud2, only if preview_stride > 0): every Nth point at preview_rate Hz,
+               small enough to watch raw vs deskewed in Foxglove over the rover radio
 
 Rotation comes from the Airy gyro (bias re-estimated whenever the rover stands still).
 Translation comes from odometry, with the lever arm from the base to the lidar taken from TF.
@@ -35,9 +38,16 @@ try:
     import tf2_ros
 except ImportError:  # pragma: no cover
     tf2_ros = None
+try:
+    from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+except ImportError:  # pragma: no cover
+    DiagnosticArray = None
 
 from deskew_core import (GyroBiasEstimator, ImuBuffer, cloud_to_struct, deskew_scan, struct_time_field,
                          struct_xyz, to_absolute_seconds)
+
+
+DIAG_OK, DIAG_WARN, DIAG_ERROR = 0, 1, 2
 
 
 def stamp_sec(stamp) -> float:
@@ -74,6 +84,13 @@ class LidarDeskewNode(Node):
         reliable_out = bool(p("publish_reliable", True).value)
         self.max_speed = float(p("max_speed", 10.0).value)       # m/s; faster odometry is treated as a glitch
         self.max_scan_span = float(p("max_scan_span", 0.3).value)  # s; longer first-to-last point = bad timestamps
+        # Odometry child frames that ARE the Airy IMU (FAST-LIO2 publishes camera_init -> body, and 'body' is not in
+        # the rover TF tree): velocity is rotated with imu_to_cloud_quat and the IMU is taken to sit at
+        # rotation_center_in_cloud_xyz (the Airy's IMU is inside the sensor, a few mm from the optical centre).
+        self.imu_body_frames = set(p("imu_body_frames", ["body"]).value)
+        self.preview_stride = int(p("preview_stride", 0).value)
+        self.preview_period = 1.0 / max(float(p("preview_rate", 2.0).value), 1e-3)
+        self._last_preview = -1e9
 
         self.imu = ImuBuffer(seconds=3.0)
         self.pending: list = []
@@ -82,12 +99,19 @@ class LidarDeskewNode(Node):
         self._base_cache: dict = {}
         self.stats = dict(n=0, ms=0.0, w_max=0.0, passthrough=0, odom_used=0)
         self._last_report = time.monotonic()
+        self.diag = dict(n=0, ms=0.0, w_max=0.0, passthrough=0, odom_used=0)
+        self._last_diag = time.monotonic()
+        self._problems: dict = {}  # level -> (message, monotonic time)
 
         sensor_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=5)
         imu_qos = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, history=HistoryPolicy.KEEP_LAST, depth=400)
         out_qos = QoSProfile(reliability=ReliabilityPolicy.RELIABLE if reliable_out else ReliabilityPolicy.BEST_EFFORT,
                              history=HistoryPolicy.KEEP_LAST, depth=2)
         self.pub = self.create_publisher(PointCloud2, self.out_topic, out_qos)
+        self.diag_pub = self.create_publisher(DiagnosticArray, "/diagnostics", 10) if DiagnosticArray else None
+        if self.preview_stride > 0:
+            self.preview_pubs = (self.create_publisher(PointCloud2, "~/preview_raw", out_qos),
+                                 self.create_publisher(PointCloud2, "~/preview_deskewed", out_qos))
         self.create_subscription(Imu, self.imu_topic, self.on_imu, imu_qos)
         self.create_subscription(PointCloud2, self.cloud_topic, self.on_cloud, sensor_qos)
         if self.odom_topic:
@@ -98,14 +122,71 @@ class LidarDeskewNode(Node):
         else:
             self.tf_buffer = None
         self.create_timer(0.02, self.try_process)  # also flushes scans whose IMU never catches up
+        self.create_timer(1.0, self.publish_diagnostics)
 
         self.get_logger().info(
             f"{self.cloud_topic} + {self.imu_topic}"
             + (f" + {self.odom_topic}" if self.odom_topic else " (rotation only)")
             + f" -> {self.out_topic}; imu_to_cloud_quat={np.round(self.R_ci.as_quat(), 4).tolist()}, stamp_at={self.stamp_at}")
         if self.R_ci.magnitude() < 1e-6:
-            self.get_logger().warn("imu_to_cloud_quat_xyzw is the identity placeholder. Confirm it with the axis check or "
+            self._warn("imu_to_cloud_quat_xyzw is the identity placeholder. Confirm it with the axis check or "
                                    "`airy_deskew_eval.py calibrate`: a wrong value makes the cloud worse, not better.")
+
+    # ------------------------------------------------------------------ logging + health
+    def _warn(self, msg: str, **kw):
+        self._problems[DIAG_WARN] = (msg, time.monotonic())
+        self.get_logger().warn(msg, **kw)
+
+    def _error(self, msg: str, **kw):
+        self._problems[DIAG_ERROR] = (msg, time.monotonic())
+        self.get_logger().error(msg, **kw)
+
+    def health(self):
+        """(level, summary, key/values) over the time since the last call; level 0 OK, 1 WARN, 2 ERROR."""
+        now = time.monotonic()
+        dt = max(now - self._last_diag, 1e-3)
+        d = self.diag
+        recent = {lvl: m for lvl, (m, t) in self._problems.items() if now - t < 5.0}
+        if DIAG_ERROR in recent:
+            level, summary = DIAG_ERROR, recent[DIAG_ERROR]
+        elif d["n"] == 0:
+            level, summary = DIAG_ERROR, (f"No scans deskewed in the last {dt:.0f} s"
+                                          + (f" ({d['passthrough']} passed through unchanged)" if d["passthrough"]
+                                             else f": nothing arriving on {self.cloud_topic}?"))
+        elif DIAG_WARN in recent:
+            level, summary = DIAG_WARN, recent[DIAG_WARN]
+        elif self.R_ci.magnitude() < 1e-6:
+            level, summary = DIAG_WARN, "imu_to_cloud_quat_xyzw is still the identity placeholder"
+        elif not self.bias.has_bias:
+            level, summary = DIAG_WARN, "Gyro bias not estimated yet: keep the rover still for 1 s"
+        else:
+            level, summary = DIAG_OK, f"Deskewing {d['n'] / dt:.1f} scans/s"
+        values = {
+            "scans_per_s": f"{d['n'] / dt:.2f}",
+            "ms_per_scan": f"{d['ms'] / d['n']:.1f}" if d["n"] else "-",
+            "passed_through": str(d["passthrough"]),
+            "odometry_used": f"{d['odom_used']}/{d['n']}" if self.odom_topic else "off",
+            "peak_rate_rad_s": f"{d['w_max']:.2f}",
+            "gyro_bias_rad_s": str(np.round(self.bias.bias, 4).tolist()) if self.bias.has_bias else "not estimated",
+            "imu_to_cloud_quat_xyzw": str(np.round(self.R_ci.as_quat(), 4).tolist()),
+            "input": f"{self.cloud_topic} + {self.imu_topic}" + (f" + {self.odom_topic}" if self.odom_topic else ""),
+            "output": self.out_topic,
+        }
+        self.diag = dict(n=0, ms=0.0, w_max=0.0, passthrough=0, odom_used=0)
+        self._last_diag = now
+        return level, summary, values
+
+    def publish_diagnostics(self):
+        level, summary, values = self.health()
+        if self.diag_pub is None:
+            return
+        st = DiagnosticStatus(level=bytes([level]), name=f"lidar_deskew: {self.out_topic}", message=summary,
+                              hardware_id="robosense_airy")
+        st.values = [KeyValue(key=k, value=v) for k, v in values.items()]
+        arr = DiagnosticArray()
+        arr.header.stamp = self.get_clock().now().to_msg()
+        arr.status = [st]
+        self.diag_pub.publish(arr)
 
     # ------------------------------------------------------------------ inputs
     def on_imu(self, msg: Imu):
@@ -130,7 +211,7 @@ class LidarDeskewNode(Node):
             v = rot.inv().apply((pos - self._prev_pose[1]) / (t - self._prev_pose[0]))
         self._prev_pose = (t, pos)
         if not np.all(np.isfinite(v)) or np.linalg.norm(v) > self.max_speed:
-            self.get_logger().warn(f"Ignoring odometry velocity {np.round(v, 2).tolist()} m/s from {self.odom_topic}.",
+            self._warn(f"Ignoring odometry velocity {np.round(v, 2).tolist()} m/s from {self.odom_topic}.",
                                    throttle_duration_sec=5.0)
             return
         if self.odom and t <= self.odom[-1][0]:
@@ -156,7 +237,7 @@ class LidarDeskewNode(Node):
         try:
             arr = cloud_to_struct(msg)
         except Exception as e:  # malformed cloud
-            self.get_logger().error(f"Cannot parse point cloud: {e}", throttle_duration_sec=5.0)
+            self._error(f"Cannot parse point cloud: {e}", throttle_duration_sec=5.0)
             return
         tname = struct_time_field(arr)
         hdr = stamp_sec(msg.header.stamp)
@@ -164,13 +245,13 @@ class LidarDeskewNode(Node):
         if tname is not None:
             t, _ = to_absolute_seconds(arr[tname].astype(np.float64), hdr)
         if t is None:
-            self.get_logger().error("Point cloud has no per-point time field: build rslidar_sdk with "
+            self._error("Point cloud has no per-point time field: build rslidar_sdk with "
                                     "POINT_TYPE XYZIRT. Passing scans through unchanged.", throttle_duration_sec=10.0)
             self.publish(msg, arr, hdr)
             return
         finite = np.isfinite(t)
         if finite.any() and np.ptp(t[finite]) > self.max_scan_span:
-            self.get_logger().error(f"Point times span {np.ptp(t[finite]):.2f} s in one scan (expected ~0.1 s): the "
+            self._error(f"Point times span {np.ptp(t[finite]):.2f} s in one scan (expected ~0.1 s): the "
                                     "'timestamp' field is not what this node expects. Passing scans through unchanged.",
                                     throttle_duration_sec=10.0)
             self.publish(msg, arr, hdr)
@@ -178,13 +259,19 @@ class LidarDeskewNode(Node):
         self.pending.append((msg, arr, t, hdr, time.monotonic()))
         if len(self.pending) > 5:  # never build up latency
             m, a_, t_, h, _ = self.pending.pop(0)
-            self.stats["passthrough"] += 1
+            self._count("passthrough")
             self.publish(m, a_, self.ref_time(t_, h))
         self.try_process()
 
     # ------------------------------------------------------------------ processing
+    def _count(self, key: str):
+        self.stats[key] += 1
+        self.diag[key] += 1
+
     def base_extrinsic(self, cloud_frame: str, base_frame: str):
         """(R_cloud_from_base, base origin in cloud frame)."""
+        if base_frame in self.imu_body_frames:
+            return self.R_ci, self.rot_center
         if self.tf_buffer is None or not base_frame or base_frame == cloud_frame:
             return (self.R_cb_param, self.b_param) if self.tf_buffer is None else (Rotation.identity(), np.zeros(3))
         key = (cloud_frame, base_frame)
@@ -192,7 +279,7 @@ class LidarDeskewNode(Node):
             try:
                 tf = self.tf_buffer.lookup_transform(cloud_frame, base_frame, Time(), timeout=Duration(seconds=0.0))
             except Exception as e:
-                self.get_logger().warn(f"No TF {cloud_frame} <- {base_frame} yet ({e}); using rotation-only deskew.",
+                self._warn(f"No TF {cloud_frame} <- {base_frame} yet ({e}); using rotation-only deskew.",
                                        throttle_duration_sec=5.0)
                 return None
             r, tr = tf.transform.rotation, tf.transform.translation
@@ -207,7 +294,7 @@ class LidarDeskewNode(Node):
             finite = np.isfinite(t)
             if not finite.any():
                 self.pending.pop(0)
-                self.stats["passthrough"] += 1
+                self._count("passthrough")
                 self.publish(msg, arr, hdr)
                 continue
             hi = float(t[finite].max())
@@ -229,24 +316,24 @@ class LidarDeskewNode(Node):
         lo, hi = float(t[finite].min()), float(t[finite].max())
         t_ref = self.ref_time(t, hdr)
         if not self.imu.t:
-            self.get_logger().warn(f"No IMU on {self.imu_topic}; publishing scans unchanged.", throttle_duration_sec=5.0)
-            self.stats["passthrough"] += 1
+            self._warn(f"No IMU on {self.imu_topic}; publishing scans unchanged.", throttle_duration_sec=5.0)
+            self._count("passthrough")
             self.publish(msg, arr, t_ref)
             return
         t_imu, w_raw = self.imu.window(min(lo, t_ref), max(hi, t_ref))
         gap_to_scan = max(t_imu[0] - lo, hi - t_imu[-1], 0.0)
         if gap_to_scan > 0.1:
             lag = self.imu.latest - hi
-            self.get_logger().error(
+            self._error(
                 f"IMU does not cover this scan (newest IMU is {lag:+.3f} s from the scan end). "
                 + ("Clocks differ: set use_lidar_clock: true in rslidar.yaml, or imu_time_offset."
                    if abs(lag) > 1.0 else "IMU stalled or dropped.")
                 + " Publishing scans unchanged.", throttle_duration_sec=5.0)
-            self.stats["passthrough"] += 1
+            self._count("passthrough")
             self.publish(msg, arr, t_ref)
             return
         if len(t_imu) > 1 and np.diff(t_imu).max() > 0.05:
-            self.get_logger().warn(f"IMU gap of {1e3 * np.diff(t_imu).max():.0f} ms inside a scan (expected 5 ms at "
+            self._warn(f"IMU gap of {1e3 * np.diff(t_imu).max():.0f} ms inside a scan (expected 5 ms at "
                                    "200 Hz); the rate is held across it.", throttle_duration_sec=5.0)
         w_c = self.R_ci.apply(w_raw - self.bias.bias)
 
@@ -258,22 +345,31 @@ class LidarDeskewNode(Node):
                 if ext is not None:
                     R_cb, b = ext
                     v_lin = R_cb.apply(od[0])
-                    self.stats["odom_used"] += 1
+                    self._count("odom_used")
             else:
-                self.get_logger().warn(f"Odometry on {self.odom_topic} is missing or older than {self.odom_max_age} s; "
+                self._warn(f"Odometry on {self.odom_topic} is missing or older than {self.odom_max_age} s; "
                                        "deskewing rotation only.", throttle_duration_sec=5.0)
 
         xyz = struct_xyz(arr)
+        preview = self.preview_stride > 0 and time.monotonic() - self._last_preview >= self.preview_period
+        raw_preview = arr[::self.preview_stride].copy() if preview else None
         out, t_ref, _ = deskew_scan(xyz, t, t_imu, w_c, t_ref=t_ref, v_lin=v_lin, b=b)
         ok = np.isfinite(out).all(axis=1)
         for k, name in enumerate("xyz"):
             arr[name][ok] = out[ok, k]
         self.publish(msg, arr, t_ref)
+        if preview:
+            self._last_preview = time.monotonic()
+            self.publish(msg, raw_preview, t_ref, self.preview_pubs[0])
+            self.publish(msg, arr[::self.preview_stride], t_ref, self.preview_pubs[1])
 
+        ms = 1e3 * (time.perf_counter() - t0)
+        w_max = float(np.linalg.norm(w_c, axis=1).max()) if len(w_c) else 0.0
+        for d in (self.stats, self.diag):
+            d["n"] += 1
+            d["ms"] += ms
+            d["w_max"] = max(d["w_max"], w_max)
         s = self.stats
-        s["n"] += 1
-        s["ms"] += 1e3 * (time.perf_counter() - t0)
-        s["w_max"] = max(s["w_max"], float(np.linalg.norm(w_c, axis=1).max()) if len(w_c) else 0.0)
         if time.monotonic() - self._last_report > 10.0 and s["n"]:
             self.get_logger().info(
                 f"{s['n']} scans deskewed in the last {time.monotonic() - self._last_report:.0f} s, "
@@ -283,12 +379,12 @@ class LidarDeskewNode(Node):
             self.stats = dict(n=0, ms=0.0, w_max=0.0, passthrough=0, odom_used=0)
             self._last_report = time.monotonic()
 
-    def publish(self, msg_in: PointCloud2, arr: np.ndarray, stamp: float):
+    def publish(self, msg_in: PointCloud2, arr: np.ndarray, stamp: float, pub=None):
         out = PointCloud2()
         out.header.frame_id = msg_in.header.frame_id
         out.header.stamp = sec_to_stamp(stamp)
-        out.height, out.width = (msg_in.height, msg_in.width) if msg_in.row_step == msg_in.width * msg_in.point_step \
-            else (1, msg_in.width * msg_in.height)
+        same_shape = len(arr) == msg_in.width * msg_in.height and msg_in.row_step == msg_in.width * msg_in.point_step
+        out.height, out.width = (msg_in.height, msg_in.width) if same_shape else (1, len(arr))
         out.fields = msg_in.fields
         out.is_bigendian = msg_in.is_bigendian
         out.point_step = msg_in.point_step
@@ -297,7 +393,7 @@ class LidarDeskewNode(Node):
         buf = array.array("B")
         buf.frombytes(arr.tobytes())
         out.data = buf
-        self.pub.publish(out)
+        (pub or self.pub).publish(out)
 
 
 def main():

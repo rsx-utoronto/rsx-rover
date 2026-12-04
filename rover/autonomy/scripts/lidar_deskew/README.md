@@ -10,11 +10,12 @@ comes from the Airy's built-in IMU, and translation from the rover's odometry.
 | `deskew_core.py` | The math (no ROS). The node, the evaluator and the unit tests all run this same code |
 | `airy_deskew_eval.py` | Offline tool on rosbags: `inspect` (sanity checks), `calibrate` (IMU→lidar rotation + IMU time offset from a recording), `axes` (the same rotation from the manual axis check), `evaluate` (scores the deskew) |
 | `INTEGRATION.md` | **Rover bring-up checklist**: calibrate, lever arm, launch, expected logs, troubleshooting, wiring consumers |
+| `rslidar_to_fastlio.py` | Republishes the **raw** cloud as `/rslidar_points_fastlio` in the field layout mainline FAST-LIO2 reads (`lidar_type: 2`) |
 | `imu_g_to_si.py` | Republishes the IMU in m/s² on `/rslidar_imu_si` (only RKO-LIO needs this) |
 | `make_sim_bag.py` | Builds a fake Airy bag (room + spinning lidar + IMU + odometry) to test everything without hardware |
 | `../../tests/test_lidar_deskew.py` | Unit tests (`python -m pytest rover/autonomy/tests/test_lidar_deskew.py`) |
 | `config/lidar_deskew.yaml` | Node parameters (repo-level `config/`) |
-| `config/airy_fast_lio.yaml` | FAST-LIO2 starting config + extrinsic notes (for the SLAM side) |
+| `config/foxglove/lidar_deskew.json` | Foxglove layout: raw vs deskewed overlay, FAST-LIO2 map/path, gyro plot, node health |
 | `config/airy_rko_lio.yaml` | RKO-LIO config (alternative deskew/odometry used for cross-checking) |
 | `rover/autonomy/launch/lidar_deskew.py` | Launch file |
 
@@ -85,18 +86,49 @@ processed, milliseconds per scan, peak rotation rate, how many scans used odomet
 through unchanged. Downstream nodes (Patchwork++, octomap, grid_map) should subscribe to
 `/rslidar_points_deskewed`.
 
-## Working with SLAM (FAST-LIO2)
+## Working with SLAM (Allan's FAST-LIO2: `rover/autonomy/config/airy.yaml`, `mapping.launch.py`)
 
-* FAST-LIO2 deskews internally, so give it the **raw** `/rslidar_points`. If it gets the deskewed cloud, the
-  motion is removed twice.
-* Its extrinsic is the inverse of ours (LiDAR pose in the IMU frame). Generate `extrinsic_R` / `extrinsic_T` with
-  `airy_deskew_eval.py axes` instead of leaving them at identity. On the rover the driver flips the cloud
-  (`pitch: π` in `rslidar.yaml`) but not the IMU, so identity is wrong. A wrong extrinsic is a likely cause of
-  LIO drifting off under hard acceleration.
-* FAST-LIO publishes `/Odometry` with an empty twist. The node differentiates the pose in that case, so
-  `odom_topic:=/Odometry` works.
-* Mainline FAST-LIO's Velodyne handler reads a relative float32 `time` field. The Airy's absolute float64
-  `timestamp` needs an Airy-aware fork; see `config/airy_fast_lio.yaml`.
+Allan's setup is on `lidar_jetson_test` (PR #42). It merges with this branch without conflicts. Three things
+need to line up:
+
+* **Fields.** `airy.yaml` uses `lidar_type: 2` (Velodyne). That handler reads float `intensity`, a float32 `time`
+  relative to the header stamp, and uint16 `ring`. rslidar_sdk publishes uint8 `intensity` and an absolute
+  float64 `timestamp`, so PCL zeroes both. FAST-LIO then guesses point times from the yaw angle, assuming a
+  Velodyne-style clockwise spin. The driver's `pitch: π` flip reverses the spin direction in the published frame,
+  so if the Airy spins like a Velodyne, FAST-LIO's own deskew runs backwards and adds skew. Fix: run `rslidar_to_fastlio.py` (`fastlio_adapter:=true`) and set
+  `lid_topic: /rslidar_points_fastlio`. It only renames and converts fields. The points stay raw, because
+  FAST-LIO deskews them itself; never feed it `/rslidar_points_deskewed`.
+* **Extrinsic.** FAST-LIO's `extrinsic_R/T` is the LiDAR pose in the IMU frame (the inverse of our quaternion),
+  and it must describe the cloud *as published*, after the driver's `pitch: π`, `z: 1.0` transform.
+  `airy_deskew_eval.py calibrate ... --sensor-origin 0 0 1` prints the exact `extrinsic_T`, `extrinsic_R` and
+  `time_offset_lidar_to_imu` lines. The values currently in `airy.yaml` don't include the flip or the 1 m
+  offset, so check them against `calibrate`.
+* **Velocity.** With `odom_topic:=/Odometry` the node uses FAST-LIO's pose (its twist is empty, so the pose is
+  differentiated). FAST-LIO's child frame `body` is the Airy IMU and isn't in the rover TF tree. The node knows
+  this (`imu_body_frames: [body]`), so no TF is needed.
+
+## Foxglove
+
+```bash
+sudo apt install ros-humble-foxglove-bridge
+ros2 launch rover lidar_deskew.py foxglove:=true fastlio_adapter:=true
+```
+
+In Foxglove, open a connection to `ws://<jetson-ip>:8765`. Then use Layouts → Import from file →
+`config/foxglove/lidar_deskew.json`. The layout has four panels:
+
+* **Deskew check**: top-down view in the `rslidar` frame, with the raw scan in red and the deskewed scan in
+  green. Walls that are doubled in red should be single in green.
+* **FAST-LIO2**: `/cloud_registered`, `/path` and `/Odometry`.
+* **Gyro plot**: the Airy gyro. Skew grows with the rotation rate.
+* **Health**: the node's `/diagnostics`, with scans/s, ms per scan, scans passed through, gyro bias and
+  odometry use.
+
+Over the rover radio the deskew panel uses the `/lidar_deskew/preview_*` topics: every 20th point at 2 Hz,
+about 0.9 MB/s (`preview_stride`, `preview_rate`). Full scans are about 4.5 MB each at 10 Hz, so they are hidden in the layout. Tick
+`/rslidar_points` and `/rslidar_points_deskewed` in the panel settings on a wired link, or when you open a
+recorded bag. Foxglove opens ROS 2 `.db3`/`.mcap` bags directly, including the simulated ones from
+`make_sim_bag.py`.
 
 ## Testing on the real Airy (Lidar Slides → Testing)
 

@@ -22,6 +22,8 @@ lidar_deskew:
     # Used only when base_from_tf is false (or TF is unavailable):
     cloud_from_base_quat_xyzw: [0.0, 0.0, 0.0, 1.0]
     base_origin_in_cloud_xyz: [0.0, 0.0, 0.0]
+    # Odometry child frames that ARE the Airy IMU, so no TF is needed: FAST-LIO2's /Odometry is camera_init -> body.
+    imu_body_frames: [body]
 
     # Without odometry: the point assumed not to move = the Airy's optical centre in the cloud frame.
     # = the x, y, z of the rslidar_sdk transform when ENABLE_TRANSFORM is ON (lidar_jetson_test: [0.0, 0.0, 1.0]).
@@ -36,3 +38,9 @@ lidar_deskew:
     max_speed: 10.0                         # m/s; faster odometry is ignored as a glitch
     max_scan_span: 0.3                      # s; a longer first-to-last point time means bad timestamps -> pass through
     publish_reliable: true                  # reliable/keep-last matched Patchwork++ best (Lidar Slides, QoS)
+
+    # Foxglove over the rover radio: every Nth point of the raw and deskewed scan on /lidar_deskew/preview_raw and
+    # /lidar_deskew/preview_deskewed. 0 = off (the launch file sets 20 when foxglove:=true:
+    # ~8.6k points x 26 B x 2 clouds x 2 Hz = ~0.9 MB/s).
+    preview_stride: 0
+    preview_rate: 2.0                       # Hz
