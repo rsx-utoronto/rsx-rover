@@ -88,7 +88,7 @@ through unchanged. Downstream nodes (Patchwork++, octomap, grid_map) should subs
 
 ## Working with SLAM (Allan's FAST-LIO2: `rover/autonomy/config/airy.yaml`, `mapping.launch.py`)
 
-Allan's setup is on `lidar_jetson_test` (PR #42). It merges with this branch without conflicts. Three things
+Allan's setup was merged into `lidar_jetson_test` (PR #42), and that branch merges with this one without conflicts. Three things
 need to line up:
 
 * **Fields.** `airy.yaml` uses `lidar_type: 2` (Velodyne). That handler reads float `intensity`, a float32 `time`

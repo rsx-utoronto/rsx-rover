@@ -88,7 +88,7 @@ Keep the rover still for 1 s after starting. Expected log lines:
 * **Patchwork++ / octomap / grid_map / elevation mapping:** subscribe to `/rslidar_points_deskewed` (same
   frame, same fields). For Patchwork++: `cloud_topic:=rslidar_points_deskewed`.
 * **FAST-LIO2 / RKO-LIO:** keep the **raw** cloud. They deskew internally.
-* **Allan's FAST-LIO2** (`mapping.launch.py` + `rover/autonomy/config/airy.yaml`, PR #42): start the field
+* **Allan's FAST-LIO2** (`mapping.launch.py` + `rover/autonomy/config/airy.yaml`, merged into `lidar_jetson_test` in PR #42): start the field
   adapter, and point FAST-LIO at it:
 
   ```bash
