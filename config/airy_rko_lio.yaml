@@ -1,0 +1,31 @@
+# RKO-LIO config for the RoboSense Airy (rslidar_sdk, ROS 2 Humble)
+# Use with:
+#   ros2 launch rko_lio odometry.launch.py config_file:=$(ros2 pkg prefix rover)/share/rover/config/airy_rko_lio.yaml \
+#       autodetect:=false lidar_topic:=/rslidar_points imu_topic:=/rslidar_imu_si base_frame:=rslidar
+
+# --- Inputs (the IMU topic is the m/s^2 one from imu_g_to_si.py, NOT /rslidar_imu_data)
+lidar_topic: /rslidar_points
+imu_topic: /rslidar_imu_si
+lidar_frame: rslidar
+imu_frame: rslidar
+base_frame: rslidar        # keep outputs in the lidar frame so they line up with /rslidar_points
+
+# --- Extrinsics, format [qx, qy, qz, qw, x, y, z]. Setting both skips TF lookups.
+# imu2base = rotation taking IMU-frame vectors into the lidar frame (from the axis check).
+# Identity = IMU axes match lidar axes. If the axis check says the IMU is upside down
+# (gravity reads -z while the lidar is upright), use [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0].
+extrinsic_imu2base_quat_xyzw_xyz:   [0.0, 0.0, 0.0, 1.0,  0.0, 0.0, 0.0]
+extrinsic_lidar2base_quat_xyzw_xyz: [0.0, 0.0, 0.0, 1.0,  0.0, 0.0, 0.0]
+
+# --- Outputs
+publish_deskewed_scan: true
+deskewed_scan_topic: /rko_lio/deskewed_scan
+publish_local_map: false
+odom_topic: /rko_lio/odom
+
+# --- LIO
+deskew: true
+initialization_phase: true  # every test run starts with the rover still
+min_range: 0.5              # also drops these points from the deskewed output; lower if Patchwork++ needs close ground
+max_range: 30.0             # Airy is a short-range sensor
+voxel_size: 1.0             # default; try 0.5 indoors if odometry jumps

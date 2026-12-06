@@ -366,6 +366,17 @@ install(PROGRAMS
   DESTINATION lib/${PROJECT_NAME}
 )
 
+# Lidar deskewing (RoboSense Airy) - see rover/autonomy/scripts/lidar_deskew/README.md
+install(PROGRAMS
+  rover/autonomy/scripts/lidar_deskew/lidar_deskew_node.py
+  rover/autonomy/scripts/lidar_deskew/deskew_core.py
+  rover/autonomy/scripts/lidar_deskew/imu_g_to_si.py
+  rover/autonomy/scripts/lidar_deskew/rslidar_to_fastlio.py
+  rover/autonomy/scripts/lidar_deskew/airy_deskew_eval.py
+  rover/autonomy/scripts/lidar_deskew/make_sim_bag.py
+  DESTINATION lib/${PROJECT_NAME}
+)
+
 # install(
 #   Files rover/drive/config/goose.yaml
 #   DESTINATION share/${PROJECT_NAME}/config

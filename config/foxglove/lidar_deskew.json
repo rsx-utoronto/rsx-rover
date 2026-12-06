@@ -1,0 +1,256 @@
+{
+  "configById": {
+    "3D!deskew": {
+      "foxglovePanelTitle": "Deskew check: red = raw, green = deskewed (rslidar frame, top-down)",
+      "cameraState": {
+        "distance": 25,
+        "perspective": false,
+        "phi": 0.01,
+        "thetaOffset": 90,
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.5,
+        "far": 5000
+      },
+      "followMode": "follow-pose",
+      "followTf": "rslidar",
+      "scene": {
+        "enableStats": false,
+        "backgroundColor": "#101418"
+      },
+      "transforms": {},
+      "layers": {
+        "grid": {
+          "layerId": "foxglove.Grid",
+          "visible": true,
+          "frameLocked": true,
+          "label": "Grid",
+          "instanceId": "grid",
+          "size": 40,
+          "divisions": 40,
+          "lineWidth": 1,
+          "color": "#248eff40",
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rotation": [
+            0,
+            0,
+            0
+          ],
+          "order": 1
+        }
+      },
+      "topics": {
+        "/lidar_deskew/preview_raw": {
+          "visible": true,
+          "pointSize": 3,
+          "pointShape": "circle",
+          "decayTime": 0,
+          "colorMode": "flat",
+          "flatColor": "#ff4d4dff"
+        },
+        "/lidar_deskew/preview_deskewed": {
+          "visible": true,
+          "pointSize": 3,
+          "pointShape": "circle",
+          "decayTime": 0,
+          "colorMode": "flat",
+          "flatColor": "#4dff88ff"
+        },
+        "/rslidar_points": {
+          "visible": false,
+          "pointSize": 2,
+          "pointShape": "circle",
+          "decayTime": 0,
+          "colorMode": "flat",
+          "flatColor": "#ff4d4dff"
+        },
+        "/rslidar_points_deskewed": {
+          "visible": false,
+          "pointSize": 2,
+          "pointShape": "circle",
+          "decayTime": 0,
+          "colorMode": "flat",
+          "flatColor": "#4dff88ff"
+        },
+        "/rko_lio/deskewed_scan": {
+          "visible": false,
+          "pointSize": 2,
+          "pointShape": "circle",
+          "decayTime": 0,
+          "colorMode": "flat",
+          "flatColor": "#4da6ffff"
+        }
+      }
+    },
+    "3D!fastlio": {
+      "foxglovePanelTitle": "FAST-LIO2 (Allan): map, path, odometry",
+      "cameraState": {
+        "distance": 40,
+        "perspective": false,
+        "phi": 45,
+        "thetaOffset": 90,
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOffset": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.5,
+        "far": 5000
+      },
+      "followMode": "follow-position",
+      "followTf": "body",
+      "scene": {
+        "enableStats": false,
+        "backgroundColor": "#101418"
+      },
+      "transforms": {},
+      "layers": {
+        "grid": {
+          "layerId": "foxglove.Grid",
+          "visible": true,
+          "frameLocked": true,
+          "label": "Grid",
+          "instanceId": "grid",
+          "size": 40,
+          "divisions": 40,
+          "lineWidth": 1,
+          "color": "#248eff40",
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rotation": [
+            0,
+            0,
+            0
+          ],
+          "order": 1
+        }
+      },
+      "topics": {
+        "/cloud_registered": {
+          "visible": true,
+          "pointSize": 2,
+          "pointShape": "circle",
+          "decayTime": 10,
+          "colorMode": "colormap",
+          "colorMap": "turbo",
+          "colorField": "z"
+        },
+        "/Laser_map": {
+          "visible": false,
+          "pointSize": 1,
+          "pointShape": "circle",
+          "decayTime": 0,
+          "colorMode": "colormap",
+          "colorMap": "turbo",
+          "colorField": "z"
+        },
+        "/path": {
+          "visible": true,
+          "lineWidth": 0.08,
+          "gradient": [
+            "#ffd24dff",
+            "#ffd24dff"
+          ]
+        },
+        "/Odometry": {
+          "visible": true
+        }
+      }
+    },
+    "Plot!gyro": {
+      "foxglovePanelTitle": "Airy gyro (rad/s): skew grows with this",
+      "paths": [
+        {
+          "value": "/rslidar_imu_data.angular_velocity.x",
+          "enabled": true,
+          "timestampMethod": "headerStamp",
+          "label": "x"
+        },
+        {
+          "value": "/rslidar_imu_data.angular_velocity.y",
+          "enabled": true,
+          "timestampMethod": "headerStamp",
+          "label": "y"
+        },
+        {
+          "value": "/rslidar_imu_data.angular_velocity.z",
+          "enabled": true,
+          "timestampMethod": "headerStamp",
+          "label": "z"
+        }
+      ],
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "floating",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 20,
+      "sidebarDimension": 240
+    },
+    "DiagnosticSummary!diag": {
+      "foxglovePanelTitle": "lidar_deskew health (/diagnostics)",
+      "minLevel": 0,
+      "pinnedIds": [],
+      "hardwareIdFilter": "",
+      "topicToRender": "/diagnostics",
+      "sortByLevel": true
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": {
+    "direction": "row",
+    "splitPercentage": 55,
+    "first": "3D!deskew",
+    "second": {
+      "direction": "column",
+      "splitPercentage": 50,
+      "first": "3D!fastlio",
+      "second": {
+        "direction": "column",
+        "splitPercentage": 55,
+        "first": "Plot!gyro",
+        "second": "DiagnosticSummary!diag"
+      }
+    }
+  }
+}
