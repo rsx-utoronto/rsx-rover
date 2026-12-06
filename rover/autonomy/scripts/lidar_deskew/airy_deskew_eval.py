@@ -668,6 +668,9 @@ def _register_pair(s0, s1, R_li, off, gyro_I, w_I, imu_t):
     return Rotation.from_matrix(T[:3, :3]).as_rotvec(), err, inl
 
 
+OFFSET_RESOLUTION = 0.005  # s; smaller IMU time offsets found by calibrate are indistinguishable from 0
+
+
 def cmd_calibrate(a):
     """Estimate the IMU->lidar rotation and the IMU time offset from a recording.
 
@@ -794,13 +797,18 @@ def cmd_calibrate(a):
         verdicts.append(("OK", f"Using the axis-aligned mounting ({snap_deg:.1f} deg away, below --snap-deg {a.snap_deg})."))
     else:
         verdicts.append(("WARN", f"Estimate is {snap_deg:.1f} deg from any axis-aligned mounting; using it as is."))
+    # On simulated bags the estimate lands within ~4 ms of the true offset (true 0 -> -3.4 / -0.3 ms, true -10 ->
+    # -13.6 ms), and a few ms barely changes the deskew. So only offsets above OFFSET_RESOLUTION are recommended.
+    recommended_off = 0.0
     if contrast < 0.05:
         verdicts.append(("WARN", "Time offset is poorly determined (fit barely changes with it): use faster, jerkier "
                                  "motion, or leave imu_time_offset at 0."))
-    elif abs(off) > 0.002:
+    elif abs(off) > OFFSET_RESOLUTION:
+        recommended_off = off
         verdicts.append(("WARN", f"IMU clock offset {1e3 * off:+.1f} ms: put imu_time_offset in config/lidar_deskew.yaml."))
     else:
-        verdicts.append(("OK", f"IMU and lidar clocks agree within {1e3 * abs(off):.1f} ms."))
+        verdicts.append(("OK", f"IMU and lidar clocks agree ({1e3 * off:+.1f} ms is within the "
+                               f"+-{1e3 * OFFSET_RESOLUTION:.0f} ms calibrate can resolve): keep imu_time_offset at 0."))
     if a.imu_to_lidar_quat is not None:
         diff = np.degrees((Rotation.from_quat(a.imu_to_lidar_quat).inv() * Rotation.from_quat(q)).magnitude())
         verdicts.append(("OK" if diff < 3 else "FAIL",
@@ -810,7 +818,7 @@ def cmd_calibrate(a):
     for level, text in verdicts:
         print(f"[{level:4s}] {text}")
     print()
-    print_extrinsics(q, a.sensor_origin, imu_time_offset=off)
+    print_extrinsics(q, a.sensor_origin, imu_time_offset=recommended_off)
 
 
 def _calib_unobservable(obs):
