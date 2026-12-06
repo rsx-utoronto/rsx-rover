@@ -33,6 +33,9 @@ lidar_deskew:
     bias_window: 1.0
     still_gyro_threshold: 0.03              # rad/s
     initial_gyro_bias: [0.0, 0.0, 0.0]      # rad/s, IMU frame; optional starting value
+    # With odometry: no bias update while it reports more than this (a slow steady turn looks like gyro bias)
+    still_speed: 0.03                       # m/s
+    still_turn_rate: 0.02                   # rad/s
 
     imu_wait_timeout: 0.05                  # s to wait for IMU covering the scan end
     max_speed: 10.0                         # m/s; faster odometry is ignored as a glitch

@@ -78,6 +78,9 @@ class LidarDeskewNode(Node):
         self.imu_wait = float(p("imu_wait_timeout", 0.05).value)
         self.bias = GyroBiasEstimator(window_s=float(p("bias_window", 1.0).value),
                                       still_gyro=float(p("still_gyro_threshold", 0.03).value))
+        # Odometry faster than this means "moving": the gyro bias is not re-estimated then.
+        self.still_speed = float(p("still_speed", 0.03).value)            # m/s
+        self.still_turn_rate = float(p("still_turn_rate", 0.02).value)    # rad/s
         init_bias = np.array(p("initial_gyro_bias", [0.0, 0.0, 0.0]).value, float)
         if np.any(init_bias):
             self.bias.bias, self.bias.has_bias = init_bias, True
@@ -95,7 +98,9 @@ class LidarDeskewNode(Node):
         self.imu = ImuBuffer(seconds=3.0)
         self.pending: list = []
         self.odom = deque(maxlen=200)  # (stamp, v_base(3), child_frame), ~2-4 s of odometry
-        self._prev_pose = None
+        self._prev_pose = None   # (t, position, orientation) of the last odometry message
+        self._twist_seen = False  # the odometry source fills in twist (else its pose is differentiated)
+        self._motion = None       # (t, speed m/s, turn rate rad/s) from the last odometry message
         self._base_cache: dict = {}
         self.stats = dict(n=0, ms=0.0, w_max=0.0, passthrough=0, odom_used=0)
         self._last_report = time.monotonic()
@@ -193,7 +198,8 @@ class LidarDeskewNode(Node):
         t = stamp_sec(msg.header.stamp) + self.imu_time_offset
         w = np.array([msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z])
         a = msg.linear_acceleration
-        if self.bias.add(t, w, float(np.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))) and self.bias.updates == 1:
+        acc_norm = float(np.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
+        if self.bias.add(t, w, acc_norm, moving=self.rover_moving(t)) and self.bias.updates == 1:
             self.get_logger().info(f"Gyro bias estimated (still for {self.bias.window_s:.1f} s): "
                                    f"{np.round(self.bias.bias, 4).tolist()} rad/s")
         self.imu.add(t, w)
@@ -201,22 +207,41 @@ class LidarDeskewNode(Node):
 
     def on_odom(self, msg: Odometry):
         t = stamp_sec(msg.header.stamp)
-        tw = msg.twist.twist.linear
-        v = np.array([tw.x, tw.y, tw.z])
+        tw = msg.twist.twist
+        v = np.array([tw.linear.x, tw.linear.y, tw.linear.z])
+        ang = getattr(tw, "angular", None)
+        w = np.array([ang.x, ang.y, ang.z]) if ang is not None else np.zeros(3)
         pp = msg.pose.pose
         pos = np.array([pp.position.x, pp.position.y, pp.position.z])
         rot = Rotation.from_quat([pp.orientation.x, pp.orientation.y, pp.orientation.z, pp.orientation.w])
-        if not np.any(v) and self._prev_pose is not None and t > self._prev_pose[0]:
-            # Some sources (e.g. FAST-LIO /Odometry) leave twist empty: differentiate the pose instead.
-            v = rot.inv().apply((pos - self._prev_pose[1]) / (t - self._prev_pose[0]))
-        self._prev_pose = (t, pos)
+        if np.any(v) or np.any(w):
+            self._twist_seen = True
+        prev, self._prev_pose = self._prev_pose, (t, pos, rot)
+        t_v, rate = t, float(np.linalg.norm(w))
+        if not self._twist_seen and prev is not None and t > prev[0]:
+            # Sources that never fill in twist (FAST-LIO /Odometry): differentiate the pose. That gives the mean
+            # velocity over the interval, so it belongs to the interval's middle, in the middle orientation.
+            # A source that has ever published a twist is trusted when it reports zero (the rover is stopped),
+            # so a pose correction while stopped never turns into a velocity.
+            dt = t - prev[0]
+            delta = (prev[2].inv() * rot).as_rotvec()
+            mid = prev[2] * Rotation.from_rotvec(0.5 * delta)
+            v = mid.inv().apply((pos - prev[1]) / dt)
+            t_v, rate = 0.5 * (t + prev[0]), float(np.linalg.norm(delta) / dt)
         if not np.all(np.isfinite(v)) or np.linalg.norm(v) > self.max_speed:
             self._warn(f"Ignoring odometry velocity {np.round(v, 2).tolist()} m/s from {self.odom_topic}.",
                                    throttle_duration_sec=5.0)
             return
-        if self.odom and t <= self.odom[-1][0]:
+        self._motion = (t_v, float(np.linalg.norm(v)), rate)
+        if self.odom and t_v <= self.odom[-1][0]:
             return
-        self.odom.append((t, v, msg.child_frame_id))
+        self.odom.append((t_v, v, msg.child_frame_id))
+
+    def rover_moving(self, t: float) -> bool:
+        """True when recent odometry shows the rover driving or turning (then the gyro bias is not re-estimated)."""
+        if self._motion is None or abs(t - self._motion[0]) > self.odom_max_age:
+            return False  # no odometry: the bias estimator relies on the gyro and accelerometer alone
+        return self._motion[1] > self.still_speed or self._motion[2] > self.still_turn_rate
 
     def odom_velocity(self, t_query: float):
         """Base velocity interpolated at t_query, or None if odometry is missing/stale."""

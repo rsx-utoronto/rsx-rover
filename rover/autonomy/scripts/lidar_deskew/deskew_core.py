@@ -134,8 +134,14 @@ class GyroBiasEstimator:
         self.updates = 0
         self._t, self._w, self._a = [], [], []
 
-    def add(self, t: float, gyro: np.ndarray, acc_norm: float) -> bool:
-        """Feed one raw IMU sample. Returns True when the bias was just updated."""
+    def add(self, t: float, gyro: np.ndarray, acc_norm: float, moving: bool = False) -> bool:
+        """Feed one raw IMU sample. Returns True when the bias was just updated.
+
+        moving: another source (rover odometry) says the robot is moving. The current window is dropped, because a
+        slow, steady turn looks exactly like a still gyro with a larger bias."""
+        if moving:
+            self._t, self._w, self._a = [], [], []
+            return False
         self._t.append(t)
         self._w.append(np.asarray(gyro, float))
         self._a.append(float(acc_norm))

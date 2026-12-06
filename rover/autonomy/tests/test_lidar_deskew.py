@@ -312,6 +312,63 @@ def test_node_odometry_interpolation_and_glitch_rejection(monkeypatch):
     assert any("Ignoring odometry" in m for lvl, m in logs if lvl == "WARN")
 
 
+def odom_msg(t, v=(0.0, 0.0, 0.0), w=(0.0, 0.0, 0.0), pos=(0.0, 0.0, 0.0), yaw=0.0, frame="base_link"):
+    q = Rotation.from_euler("z", yaw).as_quat()
+    return NS(header=NS(stamp=stamp(T_ABS + t)), child_frame_id=frame,
+              twist=NS(twist=NS(linear=NS(x=v[0], y=v[1], z=v[2]), angular=NS(x=w[0], y=w[1], z=w[2]))),
+              pose=NS(pose=NS(position=NS(x=pos[0], y=pos[1], z=pos[2]),
+                              orientation=NS(x=q[0], y=q[1], z=q[2], w=q[3]))))
+
+
+def test_gyro_bias_estimator_ignores_steady_turn_when_told_moving():
+    turn = np.array([0.0, 0.0, 0.1])                     # slow steady arc: the gyro alone looks still
+    est = dc.GyroBiasEstimator(window_s=1.0)
+    for k in range(400):
+        est.add(k / 200, turn, 1.0)
+    assert est.has_bias and np.allclose(est.bias, turn)  # why odometry gating is needed
+    est = dc.GyroBiasEstimator(window_s=1.0)
+    for k in range(400):
+        est.add(k / 200, turn, 1.0, moving=True)
+    assert not est.has_bias
+
+
+def test_node_does_not_learn_bias_while_odometry_says_moving(monkeypatch):
+    node, _, _ = load_node(monkeypatch, imu_to_cloud_quat_xyzw=Q_SIM, odom_topic="/odom")
+    for k in range(400):                                 # 2 s steady arc at 0.5 m/s, 0.1 rad/s
+        t = k / 200
+        if k % 10 == 0:
+            node.on_odom(odom_msg(t, v=(0.5, 0.0, 0.0), w=(0.0, 0.0, 0.1)))
+        node.on_imu(imu_msg(T_ABS + t, (0.0, 0.0, 0.1)))
+    assert not node.bias.has_bias
+    for k in range(400, 800):                            # then stopped for 2 s: bias is learned
+        t = k / 200
+        if k % 10 == 0:
+            node.on_odom(odom_msg(t))
+        node.on_imu(imu_msg(T_ABS + t, (0.01, -0.02, 0.005)))
+    assert node.bias.has_bias and np.allclose(node.bias.bias, [0.01, -0.02, 0.005])
+
+
+def test_node_trusts_zero_twist_from_a_source_that_publishes_twist(monkeypatch):
+    node, _, _ = load_node(monkeypatch, imu_to_cloud_quat_xyzw=Q_SIM, odom_topic="/odom")
+    node.on_odom(odom_msg(0.0, v=(1.0, 0.0, 0.0)))
+    node.on_odom(odom_msg(0.1, pos=(0.0, 0.0, 0.0)))     # stopped
+    node.on_odom(odom_msg(0.2, pos=(0.3, 0.0, 0.0)))     # EKF pose correction while stopped: not a velocity
+    v, _ = node.odom_velocity(T_ABS + 0.2)
+    assert np.allclose(v, 0.0)
+
+
+def test_node_differentiates_pose_at_interval_middle(monkeypatch):
+    node, _, _ = load_node(monkeypatch, imu_to_cloud_quat_xyzw=Q_SIM, odom_topic="/Odometry")
+    # FAST-LIO style: twist always empty. Driving 2 m/s along world +y while facing +y (yaw 90 deg).
+    for k in range(4):
+        node.on_odom(odom_msg(0.1 * k, pos=(0.0, 0.2 * k, 0.0), yaw=np.pi / 2, frame="body"))
+    ts = [o[0] - T_ABS for o in node.odom]
+    assert ts[1:] == pytest.approx([0.05, 0.15, 0.25])   # mean velocity of each interval, at its middle
+    v, frame = node.odom_velocity(T_ABS + 0.15)
+    assert np.allclose(v, [2.0, 0.0, 0.0]) and frame == "body"   # forward in the body frame
+    assert node.rover_moving(T_ABS + 0.3)
+
+
 def test_node_warns_about_placeholder_quaternion(monkeypatch):
     _, _, logs = load_node(monkeypatch)
     assert any("placeholder" in m for lvl, m in logs if lvl == "WARN")
