@@ -18,6 +18,9 @@ lidar_deskew:
     #   /odom/ekf (robot_localization), /zed_node/odom (ZED), /Odometry (FAST-LIO2)  -- "" = rotation only
     odom_topic: /odom/ekf
     odom_max_age: 0.5                       # s; older odometry -> rotation-only for that scan
+    # With use_lidar_clock: true the clouds/IMU use the Airy's clock (seconds since power-up) and odometry uses ROS
+    # time. Odometry further than this from the lidar clock is moved onto it with the offset measured from IMU arrivals.
+    odom_clock_tolerance: 1.0               # s
     base_from_tf: true                      # look up <cloud frame> <- <odom child frame> in TF
     # Used only when base_from_tf is false (or TF is unavailable):
     cloud_from_base_quat_xyzw: [0.0, 0.0, 0.0, 1.0]

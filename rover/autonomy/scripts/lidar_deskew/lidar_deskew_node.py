@@ -43,8 +43,8 @@ try:
 except ImportError:  # pragma: no cover
     DiagnosticArray = None
 
-from deskew_core import (GyroBiasEstimator, ImuBuffer, cloud_to_struct, deskew_scan, struct_time_field,
-                         struct_xyz, to_absolute_seconds)
+from deskew_core import (ClockOffset, GyroBiasEstimator, ImuBuffer, cloud_to_struct, deskew_scan,
+                         struct_time_field, struct_xyz, to_absolute_seconds)
 
 
 DIAG_OK, DIAG_WARN, DIAG_ERROR = 0, 1, 2
@@ -86,6 +86,8 @@ class LidarDeskewNode(Node):
             self.bias.bias, self.bias.has_bias = init_bias, True
         reliable_out = bool(p("publish_reliable", True).value)
         self.max_speed = float(p("max_speed", 10.0).value)       # m/s; faster odometry is treated as a glitch
+        # Odometry stamped further than this from the lidar clock is on another clock (use_lidar_clock: true).
+        self.odom_clock_tolerance = float(p("odom_clock_tolerance", 1.0).value)  # s
         self.max_scan_span = float(p("max_scan_span", 0.3).value)  # s; longer first-to-last point = bad timestamps
         # Odometry child frames that ARE the Airy IMU (FAST-LIO2 publishes camera_init -> body, and 'body' is not in
         # the rover TF tree): velocity is rotated with imu_to_cloud_quat and the IMU is taken to sit at
@@ -101,6 +103,8 @@ class LidarDeskewNode(Node):
         self._prev_pose = None   # (t, position, orientation) of the last odometry message
         self._twist_seen = False  # the odometry source fills in twist (else its pose is differentiated)
         self._motion = None       # (t, speed m/s, turn rate rad/s) from the last odometry message
+        self.clock = ClockOffset(window_s=5.0)  # ROS time - lidar time, from IMU arrivals
+        self._odom_mapped = False  # odometry stamps are being moved onto the lidar clock
         self._base_cache: dict = {}
         self.stats = dict(n=0, ms=0.0, w_max=0.0, passthrough=0, odom_used=0)
         self._last_report = time.monotonic()
@@ -171,6 +175,9 @@ class LidarDeskewNode(Node):
             "ms_per_scan": f"{d['ms'] / d['n']:.1f}" if d["n"] else "-",
             "passed_through": str(d["passthrough"]),
             "odometry_used": f"{d['odom_used']}/{d['n']}" if self.odom_topic else "off",
+            "odometry_clock": ("off" if not self.odom_topic else
+                               f"mapped onto lidar clock ({self.clock.offset:+.3f} s)" if self._odom_mapped
+                               else "same as lidar"),
             "peak_rate_rad_s": f"{d['w_max']:.2f}",
             "gyro_bias_rad_s": str(np.round(self.bias.bias, 4).tolist()) if self.bias.has_bias else "not estimated",
             "imu_to_cloud_quat_xyzw": str(np.round(self.R_ci.as_quat(), 4).tolist()),
@@ -194,8 +201,18 @@ class LidarDeskewNode(Node):
         self.diag_pub.publish(arr)
 
     # ------------------------------------------------------------------ inputs
+    def _ros_now(self):
+        """ROS time in seconds (sim time during bag playback), or None where no clock is available."""
+        try:
+            return self.get_clock().now().nanoseconds * 1e-9
+        except Exception:
+            return None
+
     def on_imu(self, msg: Imu):
         t = stamp_sec(msg.header.stamp) + self.imu_time_offset
+        now = self._ros_now()
+        if now is not None:
+            self.clock.add(t, now)
         w = np.array([msg.angular_velocity.x, msg.angular_velocity.y, msg.angular_velocity.z])
         a = msg.linear_acceleration
         acc_norm = float(np.sqrt(a.x * a.x + a.y * a.y + a.z * a.z))
@@ -205,8 +222,37 @@ class LidarDeskewNode(Node):
         self.imu.add(t, w)
         self.try_process()
 
+    def odom_time_to_lidar(self, t: float):
+        """Odometry stamp -> lidar clock, or None if it can't be placed yet.
+
+        Odometry is stamped with ROS time. With use_lidar_clock: true the clouds and IMU are not (the Airy's clock
+        counts from power-up), so without this the node would never pair odometry with a scan and would silently
+        deskew rotation only."""
+        if not self.imu.t:
+            return t  # nothing on the lidar clock to compare with yet: assume the same clock until the IMU arrives
+        gap = t - self.imu.latest
+        mapped = abs(gap) > self.odom_clock_tolerance
+        off = self.clock.offset
+        if mapped:
+            if off is None:
+                self._warn(f"Odometry on {self.odom_topic} is {gap:+.1f} s from the lidar clock and the offset "
+                           "between the clocks is not known yet; ignoring odometry.", throttle_duration_sec=5.0)
+                return None
+            t -= off
+        if mapped != self._odom_mapped:  # clock domain changed: forget odometry stamped the other way
+            self.odom.clear()
+            self._prev_pose, self._motion, self._odom_mapped = None, None, mapped
+            if mapped:
+                self.get_logger().info(
+                    f"Odometry on {self.odom_topic} is on another clock than the lidar ({gap:+.1f} s apart; "
+                    f"rslidar_sdk use_lidar_clock: true?). Mapping its stamps with the measured offset "
+                    f"{off:+.3f} s.")
+        return t
+
     def on_odom(self, msg: Odometry):
-        t = stamp_sec(msg.header.stamp)
+        t = self.odom_time_to_lidar(stamp_sec(msg.header.stamp))
+        if t is None:
+            return
         tw = msg.twist.twist
         v = np.array([tw.linear.x, tw.linear.y, tw.linear.z])
         ang = getattr(tw, "angular", None)
@@ -358,8 +404,8 @@ class LidarDeskewNode(Node):
             self.publish(msg, arr, t_ref)
             return
         if len(t_imu) > 1 and np.diff(t_imu).max() > 0.05:
-            self._warn(f"IMU gap of {1e3 * np.diff(t_imu).max():.0f} ms inside a scan (expected 5 ms at "
-                                   "200 Hz); the rate is held across it.", throttle_duration_sec=5.0)
+            self._warn(f"IMU gap of {1e3 * np.diff(t_imu).max():.0f} ms inside a scan (expected 20 ms: the "
+                                   "Airy IMU publishes 50 Hz); the rate is held across it.", throttle_duration_sec=5.0)
         w_c = self.R_ci.apply(w_raw - self.bias.bias)
 
         v_lin, b = None, self.rot_center

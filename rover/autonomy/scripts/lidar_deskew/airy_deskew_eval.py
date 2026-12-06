@@ -158,7 +158,9 @@ def cmd_inspect(a):
     # ---- IMU
     if a.imu_topic in topics:
         imu = read_imu(bag, a.imu_topic)
-        rate = (len(imu.t) - 1) / max(imu.t[-1] - imu.t[0], 1e-9)
+        dts = np.diff(imu.t)
+        rate = 1.0 / max(float(np.median(dts)), 1e-9) if len(dts) else 0.0   # typical rate: a startup backlog
+        gaps = int((dts > 0.05).sum())                                           # or a dropout doesn't skew it
         win = imu.t <= imu.t[0] + a.ref_seconds
         anorm = np.linalg.norm(imu.accel[win], axis=1)
         gmean = imu.gyro[win].mean(axis=0)
@@ -168,7 +170,7 @@ def cmd_inspect(a):
         axis = int(np.argmax(np.abs(g_dir)))
         rms_axis = np.sqrt(((imu.gyro - gmean) ** 2).mean(axis=0))
         print(f"\n--- IMU ({a.imu_topic})")
-        print(f"Rate: {rate:.1f} Hz over {imu.t[-1] - imu.t[0]:.1f} s")
+        print(f"Rate: {rate:.1f} Hz (median spacing) over {imu.t[-1] - imu.t[0]:.1f} s; gaps over 50 ms: {gaps}")
         print(f"First {a.ref_seconds:.0f} s: |accel| mean {anorm.mean():.3f} (std {anorm.std():.3f})")
         if 0.8 < anorm.mean() < 1.2:
             units = "g"
@@ -189,8 +191,11 @@ def cmd_inspect(a):
         if gmax_still > 0.05:
             verdicts.append(("WARN", f"Robot not still in first {a.ref_seconds:.0f} s (gyro up to {gmax_still:.2f} rad/s). "
                                      "Start every run with a few seconds of no motion."))
-        if rate < 100:
-            verdicts.append(("WARN", f"IMU rate {rate:.0f} Hz is low; expected ~200 Hz."))
+        if rate < 40:
+            verdicts.append(("WARN", f"IMU rate {rate:.0f} Hz is low (the Airy publishes 50 Hz): fast motion is followed "
+                                     "less closely."))
+        if gaps:
+            verdicts.append(("WARN", f"{gaps} IMU gaps over 50 ms (dropouts, or a backlog of old messages at start-up)."))
     else:
         imu = None
         verdicts.append(("FAIL", f"No IMU topic {a.imu_topic}. Check ENABLE_IMU_DATA_PARSE=ON and imu_port."))

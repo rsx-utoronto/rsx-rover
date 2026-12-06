@@ -369,6 +369,47 @@ def test_node_differentiates_pose_at_interval_middle(monkeypatch):
     assert node.rover_moving(T_ABS + 0.3)
 
 
+def test_clock_offset_takes_the_smallest_recent_delay():
+    c = dc.ClockOffset(window_s=5.0)
+    assert c.offset is None
+    for k in range(100):                                  # backlog (seen on the real Airy): 20 s of old IMU stamps
+        c.add(stamp=5.0 + 0.2 * k, received=1000.0 + 0.001 * k)   # delivered within 0.1 s
+    for k in range(200):                                  # live at 50 Hz, delay 2-12 ms, true offset 975 s
+        c.add(stamp=25.0 + 0.02 * k, received=1000.0 + 0.02 * k + 0.002 + 0.01 * ((k * 7) % 11) / 10)
+    assert c.offset == pytest.approx(975.002, abs=1e-6)
+
+
+T_LIDAR = 13961.0           # the Airy's own clock with use_lidar_clock: true (seconds since power-up)
+
+
+def test_node_maps_odometry_from_ros_time_onto_the_lidar_clock(monkeypatch):
+    node, pub, logs = load_node(monkeypatch, imu_to_cloud_quat_xyzw=Q_SIM, odom_topic="/odom")
+    ros_offset = T_ABS - T_LIDAR
+    clock = {"now": 0.0}
+    node._ros_now = lambda: clock["now"]
+    for k in range(100):                                  # IMU on the lidar clock, received 3 ms later in ROS time
+        t = T_LIDAR + 0.02 * k
+        clock["now"] = t + ros_offset + 0.003
+        node.on_imu(imu_msg(t, (0.0, 0.0, 0.0)))
+    for k in range(5):                                    # odometry stamped in ROS time
+        node.on_odom(odom_msg(T_LIDAR - T_ABS + 1.6 + 0.1 * k + ros_offset, v=(1.0, 0.0, 0.0)))
+    v, _ = node.odom_velocity(T_LIDAR + 1.8)              # queried on the lidar clock, like process() does
+    assert v[0] == pytest.approx(1.0)
+    assert node.odom[-1][0] == pytest.approx(T_LIDAR + 2.0 - 0.003, abs=1e-6)
+    assert any("another clock" in m for lvl, m in logs if lvl == "INFO")
+    _, _, values = node.health()
+    assert values["odometry_clock"].startswith("mapped")
+
+
+def test_node_ignores_odometry_on_another_clock_until_offset_known(monkeypatch):
+    node, _, logs = load_node(monkeypatch, imu_to_cloud_quat_xyzw=Q_SIM, odom_topic="/odom")
+    node._ros_now = lambda: None                          # no ROS clock: offset can't be measured
+    node.on_imu(imu_msg(T_LIDAR, (0.0, 0.0, 0.0)))
+    node.on_odom(odom_msg(5.0, v=(1.0, 0.0, 0.0)))        # stamp = T_ABS + 5 s, far from the lidar clock
+    assert not node.odom
+    assert any("offset" in m for lvl, m in logs if lvl == "WARN")
+
+
 def test_node_warns_about_placeholder_quaternion(monkeypatch):
     _, _, logs = load_node(monkeypatch)
     assert any("placeholder" in m for lvl, m in logs if lvl == "WARN")

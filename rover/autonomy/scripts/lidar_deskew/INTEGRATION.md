@@ -79,6 +79,8 @@ Keep the rover still for 1 s after starting. Expected log lines:
 | "Point times span X s" | rslidar_sdk not built with XYZIRT, or the time field isn't per-point |
 | "No TF rslidar <- base_link" | Step 3 |
 | "Odometry ... missing or older than" | `/odom/ekf` not running; check `ros2 topic hz /odom/ekf` |
+| "Odometry ... is on another clock than the lidar" (INFO) | Expected with `use_lidar_clock: true`: the Airy stamps with its own clock (seconds since power-up), odometry with ROS time. The node measures the offset and maps odometry onto the lidar clock; `/diagnostics` shows `odometry_clock: mapped ...` |
+| "... offset between the clocks is not known yet" | No ROS clock in the node (shouldn't happen on the rover); odometry is ignored, rotation-only deskew |
 | `passed through unchanged` > 0 | The Jetson can't keep up (see the ms per scan) or the IMU is lagging |
 | "No TF rslidar <- body" | Shouldn't happen: `imu_body_frames` must contain `body` for FAST-LIO's `/Odometry` |
 | Deskewed cloud looks *worse* than raw | Wrong quaternion: redo step 2 |

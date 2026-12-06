@@ -319,6 +319,32 @@ def nearest_axis_rotation(rot: Rotation):
     return snapped, float(np.degrees((snapped.inv() * rot).magnitude()))
 
 
+class ClockOffset:
+    """Offset between the lidar clock and the ROS clock, from messages stamped on one and received on the other.
+
+    With rslidar_sdk's use_lidar_clock: true, clouds and IMU are stamped by the Airy's own clock (seconds since it
+    powered up), while odometry uses ROS time. received - stamp = offset + transport delay, and the delay only adds,
+    so the smallest value over the last `window_s` seconds is the offset (to within a few ms). Messages from a
+    backlog (old stamps delivered late) give larger values and so never win the minimum."""
+
+    def __init__(self, window_s: float = 5.0):
+        self.window_s = window_s
+        self._q: deque = deque()  # (received, offset), offsets increasing: a sliding-window minimum
+
+    def add(self, stamp: float, received: float):
+        off = received - stamp
+        while self._q and self._q[0][0] < received - self.window_s:
+            self._q.popleft()
+        while self._q and self._q[-1][1] >= off:
+            self._q.pop()
+        self._q.append((received, off))
+
+    @property
+    def offset(self):
+        """ROS time minus lidar time (s), or None before any message."""
+        return self._q[0][1] if self._q else None
+
+
 class ImuBuffer:
     """Time-ordered ring buffer of (t, w_cloud) for the node."""
 

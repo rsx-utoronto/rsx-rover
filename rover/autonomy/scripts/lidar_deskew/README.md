@@ -51,7 +51,9 @@ so set `odom_topic`.
 
 ## Setup (once)
 
-1. rslidar_sdk: `ENABLE_IMU_DATA_PARSE ON`, `POINT_TYPE XYZIRT`, `use_lidar_clock: true`
+1. rslidar_sdk: `ENABLE_IMU_DATA_PARSE ON`, `POINT_TYPE XYZIRT`, `use_lidar_clock: true`. With the lidar clock,
+   clouds and IMU are stamped with the Airy's own clock (seconds since power-up, seen on real recordings), not ROS
+   time; the node maps odometry onto it automatically (`odom_clock_tolerance`). The Airy IMU publishes 50 Hz.
    (see *Lidar Slides → IMU Setup*).
 2. `colcon build --packages-select rover && source install/setup.bash`
 3. **IMU→lidar rotation (required).** The Airy driver does not publish the rotation from its IMU to the lidar,
