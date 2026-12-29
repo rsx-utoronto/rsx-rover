@@ -131,13 +131,23 @@ def generate_launch_description():
 
     Node(
         package='rslidar_sdk', 
-        executable='humble_start.py',
+        executable='rslidar_sdk_node',
         name='rslidar_sdk_node',
         output='screen',
         parameters=[{
-            'config_path': os.path.join(pkg_share, 'config', 'rslidar.yaml')}]
+            'config_path': os.path.join(pkg_share, 'config', 'airy_rslidar_sdk.yaml')}]
     ),
+    Node(
+        package='fast_lio',
+        executable='fastlio_mapping',
+        name='fastlio_mapping',
+        output='screen',
+        parameters=[
+            os.path.join(pkg_share, 'config', 'airy_fast_lio.yaml'),
+            {'use_sim_time':False},
+        ]
 
+    ),
     
 
         # Webcam nodes (for the arm)

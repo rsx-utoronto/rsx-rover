@@ -33,9 +33,9 @@ lidar:
       #Transforms
       x: 0.0
       y: 0.0
-      z: 1.0 # Arbitrary number right now for testing
+      z: 0.0 # Arbitrary number right now for testing
       roll: 0.0
-      pitch: 3.1416 # set to pi to rotate the point cloud 180 degrees around the x-axis, since our lidar is mounted upside down
+      pitch: 0.0 # set to pi to rotate the point cloud 180 degrees around the x-axis, since our lidar is mounted upside down
       yaw: 0.0
 
                                    #  When msg_source is 3, the following parameters will be used

@@ -1,0 +1,22 @@
+repositories:
+  FAST_LIO_ROS2:
+    type: git
+    url: https://github.com/rsx-utoronto/FAST_LIO_ROS2.git
+    version: rsx/ros2
+  rslidar_sdk:
+    type: git
+    url: https://github.com/rsx-utoronto/rslidar_sdk.git
+    version: rsx/main
+  rslidar_msg:
+    type: git
+    url: https://github.com/RoboSense-LiDAR/rslidar_msg.git
+    version: fe8a95cb242bd294cc3d5e3422f2093fb49a56ee
+  # FAST-LIO needs the Livox message package to compile, even with the Airy.
+  livox_ros_driver2:
+    type: git
+    url: https://github.com/rsx-utoronto/livox_ros_driver2.git
+    version: rsx/master
+  Livox-SDK2:
+    type: git
+    url: https://github.com/Livox-SDK/Livox-SDK2.git
+    version: c0796f04c143143899c87a773d9f6b7136453c0b
