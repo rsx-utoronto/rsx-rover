@@ -21,6 +21,14 @@
   <depend>tf2_ros</depend>
   <depend>tf2</depend>
   <depend>message_filters</depend>
+  <depend>nav_msgs</depend>
+
+  <!-- lidar_deskew (rover/autonomy/scripts/lidar_deskew) -->
+  <exec_depend>tf2_ros_py</exec_depend>
+  <exec_depend>python3-numpy</exec_depend>
+  <exec_depend>python3-scipy</exec_depend>
+  <exec_depend>diagnostic_msgs</exec_depend>
+  <!-- optional, for `ros2 launch rover lidar_deskew.py foxglove:=true`: ros-humble-foxglove-bridge -->
 
   <build_depend>eigen3_cmake_module</build_depend>
   <build_depend>Eigen3</build_depend>
