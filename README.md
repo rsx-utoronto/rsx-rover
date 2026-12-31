@@ -32,7 +32,7 @@ cd ..
 colcon build
 ```
 
-### Managing Repository Dependencies using vcs2l (Experimental, added by Jiaxu Zhao on Dec 31 2026)
+### Managing Repository Dependencies using vcs2l (Jiaxu Zhao, Dec 31 2026)
 
 The ROS vcs2l (previously vcstool) package allows users to manage and maintain consistent dependencies in workspaces that rely on multiple repositories/packages. 
 ([GitHub](https://github.com/ros-infrastructure/vcs2l), [ROS infrastructure docs](https://ros-infrastructure.github.io/vcs2l/index.html)) 
